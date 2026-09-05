@@ -36,8 +36,16 @@ class DshBridgeConfig(BaseConfig):
         )
         adopt_external_web: bool = Field(
             default=True,
-            description="复用已运行的 DSH Web 时是否接管其生命周期"
-            "（MoFox 关闭时一并终止；false 则保留外部 DSH 继续运行）",
+            description="发现已运行的 DSH Web 时是否接管它"
+            "（true=接管并纳入 MoFox 生命周期管理；false=仅复用不接管）",
+        )
+        attach_manage_lifecycle: bool = Field(
+            default=True,
+            description="接管外部 DSH 进程时的默认生命周期策略："
+            "true=MoFox 关闭时随行终止（防孤儿占用端口）；"
+            "false=MoFox 关闭后保留该进程。"
+            "对 adopt_external_web 接管、孤儿接管与 process_attach 操作同时生效；"
+            "process_attach 可用 manage_lifecycle 参数逐次覆盖",
         )
         auto_start_web: bool = Field(
             default=True,

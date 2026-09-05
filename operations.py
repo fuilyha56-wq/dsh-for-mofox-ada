@@ -439,7 +439,11 @@ class DshOperationDispatcher:
         return await self.runtime.attach_process(
             self._required_str(params, "process_id"),
             pid,
-            manage_lifecycle=self._bool(params, "manage_lifecycle", True),
+            manage_lifecycle=(
+                None
+                if "manage_lifecycle" not in params
+                else self._bool(params, "manage_lifecycle", True)
+            ),
         )
 
     async def _execute_process_detach(self, params: dict[str, Any]) -> dict[str, Any]:

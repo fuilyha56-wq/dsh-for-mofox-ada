@@ -86,6 +86,7 @@ class DshRuntimeOptions:
     protocol_mode: str = "auto"
     web_token: str = ""
     adopt_external_web: bool = True
+    attach_manage_lifecycle: bool = True
     default_timeout: float = 300.0
     max_timeout: float = 3600.0
     max_response_bytes: int = 8 * 1024 * 1024
@@ -526,13 +527,14 @@ class DshBridgeRuntime:
         process_id: str,
         pid: int,
         *,
-        manage_lifecycle: bool = True,
+        manage_lifecycle: bool | None = None,
     ) -> dict[str, Any]:
         """接管一个已在运行的 DSH 进程。
 
         通过 PID 把外部启动的 DSH（例如用户自己开的 PowerShell 终端里的
         ``dsh web``）纳入桥管理：``manage_lifecycle=True`` 时 MoFox 关闭
-        会一并终止它（进程树强杀）；``False`` 时仅登记监控、不动其生命周期。
+        会一并终止它（进程树强杀）；``False`` 时仅登记监控、不动其生命
+        周期。缺省取 ``options.attach_manage_lifecycle`` 配置。
         attach 的进程不接管 stdio——输出仍走它自己的终端。
         """
 
@@ -540,6 +542,11 @@ class DshBridgeRuntime:
         self._validate_process_id(process_id)
         if pid <= 0:
             raise ValueError("pid 必须是正整数")
+        manage = (
+            self.options.attach_manage_lifecycle
+            if manage_lifecycle is None
+            else manage_lifecycle
+        )
         existing = self._processes.get(process_id)
         if existing is not None and existing.process.returncode is None:
             raise ValueError(f"进程已存在: {process_id}")
@@ -559,7 +566,7 @@ class DshBridgeRuntime:
             started_at=datetime.now(UTC).isoformat(),
             output_limit=self.options.process_output_bytes,
             attached=True,
-            managed_by_runtime=manage_lifecycle,
+            managed_by_runtime=manage,
         )
         self._processes[process_id] = record
         record.monitor_task = self._task_manager.create_task(
@@ -568,8 +575,7 @@ class DshBridgeRuntime:
             daemon=True,
         )
         _logger.info(
-            f"已接管外部 DSH 进程 pid={pid} "
-            f"(manage_lifecycle={manage_lifecycle})"
+            f"已接管外部 DSH 进程 pid={pid} (manage_lifecycle={manage})"
         )
         return record.status()
 
@@ -678,9 +684,9 @@ class DshBridgeRuntime:
         orphan = self._find_port_owner_pid(port)
         if orphan is not None:
             # 端口被占用但 RPC 探测失败：大概率是上次 MoFox 异常退出留下的
-            # DSH 孤儿。接管它（含生命周期），让它继续服务并被本次关闭回收。
+            # DSH 孤儿。接管它（按配置的生命周期策略），继续服务或被关闭回收。
             try:
-                await self.attach_process("dsh-web", orphan, manage_lifecycle=True)
+                await self.attach_process("dsh-web", orphan)
                 await self.protocol.reset()
                 probe = await self.protocol.call("host.describe", {})
                 if not probe.ok:
@@ -786,9 +792,11 @@ class DshBridgeRuntime:
         if pid is None or pid == os.getpid():
             return
         try:
-            await self.attach_process("dsh-web", pid, manage_lifecycle=True)
+            await self.attach_process("dsh-web", pid)
             _logger.info(
-                f"已接管运行中的 DSH Web pid={pid}（MoFox 关闭时将一并终止）"
+                "已接管运行中的 DSH Web pid="
+                f"{pid}（生命周期策略 attach_manage_lifecycle="
+                f"{self.options.attach_manage_lifecycle}）"
             )
         except (PermissionError, ValueError) as exc:
             _logger.debug(f"未能接管运行中的 DSH Web pid={pid}: {exc}")

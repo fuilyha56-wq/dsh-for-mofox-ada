@@ -72,6 +72,7 @@ class DshAdapterPlugin(BasePlugin):
                 protocol_mode=bridge.protocol_mode,
                 web_token=bridge.web_token,
                 adopt_external_web=bridge.adopt_external_web,
+                attach_manage_lifecycle=bridge.attach_manage_lifecycle,
                 default_timeout=bridge.default_timeout_seconds,
                 max_timeout=bridge.max_timeout_seconds,
                 max_response_bytes=bridge.max_response_bytes,

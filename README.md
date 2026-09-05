@@ -69,10 +69,10 @@ DSH 使用 pnpm 安装 git 依赖；若它提示需要在 profile 的 `pnpm-work
 | `dsh_adapter:action:dsh_operate` | LLM 完整 DSH 操作 Action |
 | `dsh_adapter:action:dsh_respond` | LLM 在当前 DSH 私聊流中结构化回答问题或审批 |
 
-## 启动
+## 启动与配置
 
 当前机器已经全局安装 `@deepseek-ai/dsh`。默认配置使用 `dsh` 命令和
-`~/.dsh`，并在 `http://127.0.0.1:18948` 自动启动 Web profile。
+`~/.dsh`，自动探测或启动 `http://127.0.0.1:18948` 的 Web profile。
 
 Neo-MoFox 首次加载插件时会生成：
 
@@ -80,20 +80,29 @@ Neo-MoFox 首次加载插件时会生成：
 config/plugins/dsh_adapter/config.toml
 ```
 
-常用配置：
+完整配置项（含默认值）：
 
 ```toml
 [bridge]
-enabled = true
-dsh_command = "dsh"
-dsh_home = "~/.dsh"
-default_workspace = "."
-web_base_url = "http://127.0.0.1:18948"
-protocol_mode = "auto"
-web_token = ""
-adopt_external_web = true
-auto_start_web = true
-start_event_streams = true
+enabled = true                        # 是否启用 DSH 桥接
+dsh_command = "dsh"                   # DSH 可执行命令或绝对路径
+dsh_home = "~/.dsh"                   # DSH_HOME 数据目录
+default_workspace = "."               # DSH 默认工作目录
+web_base_url = "http://127.0.0.1:18948"  # DSH Web 根地址
+protocol_mode = "auto"                # 协议代际：auto / legacy / modern
+web_token = ""                        # modern token（自动启动时自动提取）
+adopt_external_web = true             # 发现已运行 DSH Web 时是否接管
+attach_manage_lifecycle = true        # 接管进程的默认生命周期策略
+auto_start_web = true                 # 探测失败时是否自动启动 Web
+web_start_timeout_seconds = 30.0      # 等待 Web 就绪秒数
+start_event_streams = true            # 是否自动订阅事件流
+default_timeout_seconds = 300.0       # CLI/HTTP 默认超时
+max_timeout_seconds = 3600.0          # 外部可指定的最大超时
+max_response_bytes = 8388608          # 单次响应最大字节数
+process_output_bytes = 4194304        # 每进程输出缓冲上限
+event_buffer_size = 2000              # 每条事件流缓冲上限
+allow_arbitrary_data_paths = false    # 是否允许读 DSH_HOME 之外的文件
+allow_sensitive_data = false          # 是否允许读凭据存储
 
 [router]
 enabled = true
@@ -103,6 +112,7 @@ allow_remote_without_token = false
 [llm]
 expose_tools = true
 expose_actions = true
+max_result_characters = 30000
 
 [interaction]
 enabled = true
@@ -113,14 +123,46 @@ max_event_text_characters = 12000
 persist_pending_requests = true
 ```
 
-`web_base_url` 若指向已运行的 DSH Web 服务，插件会直接复用，并默认接管其生命周期
-（`bridge.adopt_external_web = true`）：MoFox 关闭时一并终止该 DSH，避免孤儿进程占用
-端口；若你希望 MoFox 关闭后保留自己启动的 DSH，把该项设为 `false`。
+## 进程生命周期管理
 
-MoFox 拉起或接管的 DSH 在关闭时按进程树强杀（Windows `taskkill /T`），不会再出现
-残留 node 子进程或端口占用。需要独立 PowerShell 窗口手动观察 DSH 时，可用
-`process_start` 的 `new_console` 参数；接管任意外部 DSH 进程用 `process_attach`，
-解除接管（不终止）用 `process_detach`。
+MoFox 与 DSH 进程的关系由两个配置项控制，全部写在 `[bridge]` 段：
+
+### `adopt_external_web`（发现已运行的 DSH Web 时怎么办）
+
+启动时若 `web_base_url` 已有可用的 DSH Web（你自己开的，或上次遗留的）：
+
+- `true`（默认）：接管它——纳入桥管理，`/dsh processes` 可见
+- `false`：仅复用不接管——你自己开的 DSH 在 MoFox 关闭后继续运行
+
+### `attach_manage_lifecycle`（接管进程的默认生命周期策略）
+
+所有「接管」动作（`adopt_external_web` 接管、孤儿接管、`process_attach` 操作）
+的默认策略：
+
+- `true`（默认）：**MoFox 关闭时随行终止**（进程树强杀）——杜绝孤儿进程
+  占用端口，适合「DSH 只是给 MoFox 用的」场景
+- `false`：仅登记监控——MoFox 关闭后该进程继续运行，适合「DSH 是我自己开的，
+  MoFox 只是借用」场景
+
+`process_attach` 操作可用 `manage_lifecycle` 参数逐次覆盖这个默认值。
+
+### 行为总结
+
+| 场景 | 默认行为 |
+| --- | --- |
+| MoFox 自动拉起 DSH Web | MoFox 关闭时进程树强杀，端口释放 |
+| 发现已运行的 DSH Web | 接管复用，关闭时随行终止 |
+| 端口被孤儿占用 | 找到孤儿 PID 接管复用，关闭时回收 |
+| 你自己开 DSH 且不想被关 | `adopt_external_web = false`，或 `attach_manage_lifecycle = false` |
+
+### 手动操作
+
+- 独立 PowerShell 窗口跑 DSH（便于观察/手动操作）：
+  `process_start` 加 `"new_console": true`
+- 接管任意外部 DSH 进程：`process_attach`（参数 `process_id`、`pid`，可选
+  `manage_lifecycle`）
+- 解除接管但不终止：`process_detach`
+- 立即终止一个进程（含整树）：`process_stop`
 
 `interaction.enabled = true` 且 `bridge.start_event_streams = true` 时，原生 Adapter
 负责先注册 Runtime listener、再按代际订阅下行事件流：legacy 订阅
