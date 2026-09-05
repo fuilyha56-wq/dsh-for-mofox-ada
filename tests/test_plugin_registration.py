@@ -63,7 +63,7 @@ def test_manifest_registers_adapter_and_response_action() -> None:
         for entry in manifest["include"]
     }
 
-    assert manifest["version"] == "1.0.0"
+    assert manifest["version"] == "1.0.1"
     assert len(manifest["include"]) == 12
     assert ("adapter", "dsh_adapter") in includes
     assert ("action", "dsh_respond") in includes
@@ -78,7 +78,7 @@ def test_dsh_bundle_metadata_registers_the_package_patch() -> None:
     patch = (root / "cordis.patch.yml").read_text(encoding="utf-8")
 
     assert package["name"] == "dsh-for-mofox-ada"
-    assert package["version"] == "1.0.0"
+    assert package["version"] == "1.0.1"
     assert package["type"] == "module"
     assert package["main"] == "index.js"
     assert package["dsh"]["bundle"] == {"patch": "./cordis.patch.yml"}
