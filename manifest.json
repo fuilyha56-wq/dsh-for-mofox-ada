@@ -4,6 +4,8 @@
   "version": "1.0.1",
   "description": "让 Neo-MoFox 完整调用和管理 DeepSeek Harness（双代协议自动适配）",
   "author": "MoFox User",
+  "github_owner": "fuilyha56-wq",
+  "github_repo": "dsh-for-mofox-ada",
   "dependencies": {
     "plugins": [],
     "components": []
