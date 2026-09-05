@@ -8,6 +8,7 @@ from datetime import datetime
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, cast
+from uuid import uuid4
 
 from mofox_wire import CoreSink, MessageEnvelope
 from mofox_wire.types import UserRole
@@ -208,7 +209,7 @@ class DshInteractionResponder:
         result = build_result(interaction)
         await self._registry.mark_responding(rpc_id)
         try:
-            receipt = await self._runtime.client.respond(rpc_id, result)
+            receipt = await self._runtime.protocol.respond(rpc_id, result)
         except BaseException:
             await self._registry.mark_pending(rpc_id)
             raise
@@ -385,10 +386,12 @@ class DshTransportAdapter(BaseAdapter):
         _logger.info("DSH Transport Adapter 已停止")
 
     async def health_check(self) -> bool:
-        """确认 host.describe 成功且 mux、host 两条流均处于运行状态。"""
+        """确认协议层探测成功且事件流均处于运行状态。"""
 
         try:
-            result = await self.runtime.client.call_async("host.describe", {})
+            result = await self.runtime.protocol.call("host.describe", {})
+            if result.ok is not True:
+                result = await self.runtime.protocol.call("settings.describe", {})
             if result.ok is not True:
                 return False
             return all(
@@ -482,7 +485,7 @@ class DshTransportAdapter(BaseAdapter):
             f"stream={event.stream}, sequence={event.sequence}, "
             f"payload_type={payload_type!r}, session_id={session_id!r}"
         )
-        if payload_type == "host/session-removed":
+        if payload_type in {"host/session-removed", "api-session/removed"}:
             if isinstance(session_id, str) and session_id:
                 await self.interaction_registry.mark_session_stale(session_id)
                 _logger.info(f"DSH session 已移除，已清理 pending 交互: {session_id!r}")
@@ -586,9 +589,14 @@ class DshTransportAdapter(BaseAdapter):
                 ),
             )
         try:
-            rpc_result = await self.runtime.client.call_async(
+            rpc_result = await self.runtime.protocol.call(
                 "session.prompt",
-                {"sessionId": session_id, "mode": "queue", "content": content},
+                {
+                    "requestId": str(uuid4()),
+                    "sessionId": session_id,
+                    "mode": "queue",
+                    "content": content,
+                },
             )
         except asyncio.CancelledError:
             raise

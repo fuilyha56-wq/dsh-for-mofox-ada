@@ -75,9 +75,11 @@ class DshPendingInteraction:
     def from_runtime_event(cls, event: DshRuntimeEvent) -> DshPendingInteraction | None:
         """从运行时事件提取完整 pending 交互；不适用或畸形事件安全返回 None。
 
-        只接受完整 ``server-request`` 信封中 ``payload.type`` 为
-        ``question/requested`` 或 ``approval/requested`` 的事件；缺 rpcId、
-        sessionId 或 approval 缺 approvalId 的畸形事件一律返回 None，绝不抛异常。
+        支持两种代际的事件名：legacy 的 ``question/requested`` /
+        ``approval/requested``，以及 modern（0.1.2+）waterfall 帧的
+        ``user-questions/request`` / ``approval/request``。modern 事件的
+        rpcId 即原始 ``eventId``；缺 rpcId、sessionId 或 approval 缺
+        approvalId 的畸形事件一律返回 None，绝不抛异常。
         """
 
         message = event.message
@@ -93,11 +95,22 @@ class DshPendingInteraction:
         if not isinstance(session_id, str) or not session_id:
             return None
         payload_type = payload.get("type")
-        if payload_type == "question/requested":
+        if payload_type in {"question/requested", "user-questions/request"}:
             kind: InteractionKind = "question"
             approval_id: str | None = None
         elif payload_type == "approval/requested":
             approval_id = payload.get("approvalId")
+            if not isinstance(approval_id, str) or not approval_id:
+                return None
+            kind = "approval"
+        elif payload_type == "approval/request":
+            fallback = payload.get("eventId")
+            approval_id = (
+                payload.get("approvalId")
+                if isinstance(payload.get("approvalId"), str)
+                and payload.get("approvalId")
+                else fallback
+            )
             if not isinstance(approval_id, str) or not approval_id:
                 return None
             kind = "approval"

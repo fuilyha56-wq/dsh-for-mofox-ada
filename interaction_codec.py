@@ -13,7 +13,13 @@ from typing import Any
 from .interactions import DshPendingInteraction
 
 QUESTION_PAYLOAD_TYPE = "question/requested"
+QUESTION_PAYLOAD_TYPES: frozenset[str] = frozenset(
+    {"question/requested", "user-questions/request"}
+)
 APPROVAL_PAYLOAD_TYPE = "approval/requested"
+APPROVAL_PAYLOAD_TYPES: frozenset[str] = frozenset(
+    {"approval/requested", "approval/request"}
+)
 
 APPROVAL_OUTCOMES: frozenset[str] = frozenset({"allowed-once", "rejected"})
 
@@ -40,9 +46,10 @@ def _require_question_payload(interaction: DshPendingInteraction) -> dict[str, A
     payload = interaction.payload
     if not isinstance(payload, dict):
         raise ValueError(f"交互 {interaction.rpc_id!r} 的 payload 不是 JSON 对象")
-    if payload.get("type") != QUESTION_PAYLOAD_TYPE:
+    if payload.get("type") not in QUESTION_PAYLOAD_TYPES:
         raise ValueError(
-            f"交互 {interaction.rpc_id!r} 的 payload.type 不是 {QUESTION_PAYLOAD_TYPE!r}"
+            f"交互 {interaction.rpc_id!r} 的 payload.type 不是 "
+            f"{QUESTION_PAYLOAD_TYPE!r} 或 'user-questions/request'"
         )
     return payload
 
@@ -245,9 +252,10 @@ def build_approval_response(
     payload = interaction.payload
     if not isinstance(payload, dict):
         raise ValueError(f"交互 {interaction.rpc_id!r} 的 payload 不是 JSON 对象")
-    if payload.get("type") != APPROVAL_PAYLOAD_TYPE:
+    if payload.get("type") not in APPROVAL_PAYLOAD_TYPES:
         raise ValueError(
-            f"交互 {interaction.rpc_id!r} 的 payload.type 不是 {APPROVAL_PAYLOAD_TYPE!r}"
+            f"交互 {interaction.rpc_id!r} 的 payload.type 不是 "
+            f"{APPROVAL_PAYLOAD_TYPE!r} 或 'approval/request'"
         )
     approval_id = interaction.approval_id
     if not isinstance(approval_id, str) or not approval_id:

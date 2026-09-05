@@ -41,12 +41,41 @@ IMMEDIATE_PAYLOAD_TYPES: frozenset[str] = frozenset(
         "question/resolved",
         "approval/resolved",
         "host/agent-error",
+        "user-questions/request",
+        "approval/request",
+        "api-session/error",
     }
 )
 RESPONSE_PAYLOAD_TYPES: frozenset[str] = frozenset(
-    {"question/requested", "approval/requested"}
+    {
+        "question/requested",
+        "approval/requested",
+        "user-questions/request",
+        "approval/request",
+    }
 )
 TURN_END_EVENT_TYPE = "turn/end"
+
+#: modern（0.1.2+）$events 逻辑流下发的事件名集合与语义归类。
+#: ``api-session/status`` 参数为 [sessionId, active]；``api-session/error``
+#: 为会话级错误（立即投递）；其余 ``api-session/*`` 与 ``session/*`` 属于
+#: 进度信号；``bridge/*`` 是适配器自身控制帧，仅缓冲不投递。
+MODERN_PROGRESS_TYPES: frozenset[str] = frozenset(
+    {
+        "api-session/status",
+        "api-session/activity",
+        "api-session/added",
+        "api-session/removed",
+        "api-session/turn",
+        "api-session/message",
+        "api-session/tool",
+        "agent-preset/selected",
+        "commands/change",
+        "credentials/reference-updated",
+        "llm/adapters-updated",
+        "settings/document-updated",
+    }
+)
 EXTRA_WHITELIST: frozenset[str] = frozenset(
     {
         "dsh_rpc_id",
@@ -243,13 +272,34 @@ def _render_resolved(
 
 
 def _render_agent_error(payload: dict[str, Any], rpc_id: str, session_id: str) -> str:
-    """渲染 host/agent-error：携带 sessionId 与错误 message。"""
+    """渲染 host/agent-error 与 modern api-session/error：sessionId 与错误信息。"""
 
     lines: list[str] = [f"DSH 代理错误 (rpcId: {rpc_id})", f"sessionId: {session_id}"]
     message = payload.get("message")
     if isinstance(message, str) and message:
         lines.append(f"message: {message}")
+    else:
+        value = payload.get("value")
+        if isinstance(value, str) and value:
+            lines.append(f"message: {value}")
     return "\n".join(lines)
+
+
+def _render_modern_progress(
+    payload: dict[str, Any],
+    session_id: str,
+) -> str:
+    """渲染 modern 代普通进度事件（status/activity 等一次性摘要行）。"""
+
+    payload_type = payload.get("type", "api-session/event")
+    state = payload.get("value")
+    if isinstance(state, bool):
+        detail = "active" if state else "idle"
+    elif isinstance(state, str) and state.strip():
+        detail = state.strip()
+    else:
+        detail = "-"
+    return f"DSH 进度：{payload_type} ({session_id[:16]}…): {detail}"
 
 
 def _render_turn_end(
@@ -324,7 +374,12 @@ def render_dsh_event(
     session_id = payload.get("sessionId")
     if not isinstance(session_id, str) or not session_id:
         return None
-    if payload_type != "session/event" and payload_type not in IMMEDIATE_PAYLOAD_TYPES:
+    is_modern_progress = payload_type in MODERN_PROGRESS_TYPES
+    if (
+        payload_type != "session/event"
+        and payload_type not in IMMEDIATE_PAYLOAD_TYPES
+        and not is_modern_progress
+    ):
         return None
 
     nested_event: dict[str, Any] | None = None
@@ -346,20 +401,29 @@ def render_dsh_event(
     if nested_event is not None and session_event_type == TURN_END_EVENT_TYPE:
         text = _render_turn_end(nested_event, rpc_id, session_id)
         immediate = True
-    elif payload_type in IMMEDIATE_PAYLOAD_TYPES:
-        if payload_type == "question/requested":
-            text = _render_question(payload, rpc_id, session_id)
-        elif payload_type == "approval/requested":
-            text = _render_approval(payload, rpc_id, session_id)
-        elif payload_type == "question/resolved":
-            text = _render_resolved(payload, rpc_id, session_id, "问题已解决")
-        elif payload_type == "approval/resolved":
-            text = _render_resolved(payload, rpc_id, session_id, "审批已解决")
-        else:
-            text = _render_agent_error(payload, rpc_id, session_id)
+    elif payload_type in {"question/requested", "user-questions/request"}:
+        text = _render_question(payload, rpc_id, session_id)
+        immediate = True
+    elif payload_type in {"approval/requested", "approval/request"}:
+        text = _render_approval(payload, rpc_id, session_id)
+        immediate = True
+    elif payload_type == "question/resolved":
+        text = _render_resolved(payload, rpc_id, session_id, "问题已解决")
+        immediate = True
+    elif payload_type == "approval/resolved":
+        text = _render_resolved(payload, rpc_id, session_id, "审批已解决")
+        immediate = True
+    elif payload_type == "api-session/error":
+        text = _render_agent_error(payload, rpc_id, session_id)
+        immediate = True
+    elif payload_type == "host/agent-error":
+        text = _render_agent_error(payload, rpc_id, session_id)
         immediate = True
     elif nested_event is not None:
         text = _render_progress(nested_event)
+        immediate = False
+    elif is_modern_progress:
+        text = _render_modern_progress(payload, session_id)
         immediate = False
     else:
         text = f"DSH 进度：{payload_type}"

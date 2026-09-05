@@ -40,12 +40,17 @@ class _RespondClient:
             raise outcome
         return outcome
 
+    async def call(self, method: str, payload: dict[str, Any]) -> Any:
+        """协议层调用桩； responder 不应使用。"""
+
+        raise AssertionError(f"unexpected protocol call: {method}")
+
 
 class _RuntimeStub:
-    """向 responder 提供最小 client 容器。"""
+    """向 responder 提供最小 protocol 容器。"""
 
-    def __init__(self, client: _RespondClient) -> None:
-        self.client = client
+    def __init__(self, protocol: _RespondClient) -> None:
+        self.protocol = protocol
 
 
 def _make_question() -> DshPendingInteraction:

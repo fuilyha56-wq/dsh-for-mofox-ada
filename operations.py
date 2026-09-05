@@ -95,7 +95,7 @@ class DshOperationDispatcher:
         self._reject_unknown(params, set())
         web: dict[str, Any]
         try:
-            web = (await self.runtime.client.call_async("host.describe", {})).to_dict()
+            web = (await self.runtime.protocol.call("host.describe", {})).to_dict()
         except Exception as exc:
             web = {"ok": False, "transport_error": str(exc)}
         return {
@@ -131,9 +131,9 @@ class DshOperationDispatcher:
         self._reject_unknown(params, {"session_id"})
         session_id = self._optional_str(params, "session_id")
         if session_id is None or not session_id.strip():
-            result = await self.runtime.client.call_async("llm.models", {})
+            result = await self.runtime.protocol.call("llm.models", {})
             return result.to_dict()
-        result = await self.runtime.client.call_async(
+        result = await self.runtime.protocol.call(
             "session.models",
             {"sessionId": session_id},
         )
@@ -143,14 +143,14 @@ class DshOperationDispatcher:
         """列出 DSH 会话，供会话级操作选择准确目标。"""
 
         self._reject_unknown(params, set())
-        result = await self.runtime.client.call_async("session.list", {})
+        result = await self.runtime.protocol.call("session.list", {})
         return result.to_dict()
 
     async def _execute_preset_list(self, params: dict[str, Any]) -> dict[str, Any]:
         """列出 DSH 实时提供的 Agent preset 模式。"""
 
         self._reject_unknown(params, set())
-        result = await self.runtime.client.call_async("agentPreset.list", {})
+        result = await self.runtime.protocol.call("agentPreset.list", {})
         return result.to_dict()
 
     async def _execute_preset_switch(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -159,7 +159,7 @@ class DshOperationDispatcher:
         self._reject_unknown(params, {"session_id", "preset"})
         session_id = self._required_str(params, "session_id")
         requested_preset = self._required_str(params, "preset")
-        catalog = await self.runtime.client.call_async("agentPreset.list", {})
+        catalog = await self.runtime.protocol.call("agentPreset.list", {})
         if not catalog.ok or not isinstance(catalog.value, dict):
             raise RuntimeError(f"无法读取 DSH 模式目录: {catalog.to_dict()}")
 
@@ -195,7 +195,7 @@ class DshOperationDispatcher:
             raise ValueError(
                 f"DSH 模式 {selected['id']} 当前不可用: {selected['broken']}"
             )
-        result = await self.runtime.client.call_async(
+        result = await self.runtime.protocol.call(
             "agentPreset.select",
             {"sessionId": session_id, "agentPreset": selected["id"]},
         )
@@ -228,7 +228,7 @@ class DshOperationDispatcher:
         }
         if reasoning_effort is not None and reasoning_effort.strip():
             payload["reasoningEffort"] = reasoning_effort
-        result = await self.runtime.client.call_async("session.selectModel", payload)
+        result = await self.runtime.protocol.call("session.selectModel", payload)
         return result.to_dict()
 
     async def _resolve_model_selection(
@@ -240,7 +240,7 @@ class DshOperationDispatcher:
     ) -> tuple[str, str]:
         """从 DSH 会话目录中解析并校验 provider、模型与推理等级。"""
 
-        catalog = await self.runtime.client.call_async(
+        catalog = await self.runtime.protocol.call(
             "session.models",
             {"sessionId": session_id},
         )
@@ -340,7 +340,7 @@ class DshOperationDispatcher:
         payload = params.get("payload", {})
         if not isinstance(payload, dict):
             raise TypeError("payload 必须是 JSON 对象")
-        result = await self.runtime.client.call_async(
+        result = await self.runtime.protocol.call(
             self._required_str(params, "method"),
             payload,
         )
@@ -353,7 +353,7 @@ class DshOperationDispatcher:
         result = params.get("result")
         if not isinstance(result, dict):
             raise TypeError("result 必须是 JSON 对象")
-        return await self.runtime.client.respond(
+        return await self.runtime.protocol.respond(
             self._required_str(params, "rpc_id"),
             result,
         )

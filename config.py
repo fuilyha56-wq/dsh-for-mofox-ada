@@ -25,6 +25,15 @@ class DshBridgeConfig(BaseConfig):
             default="http://127.0.0.1:18948",
             description="DSH Web profile 的根地址",
         )
+        protocol_mode: Literal["auto", "legacy", "modern"] = Field(
+            default="auto",
+            description="DSH Web 协议代际：auto 自动探测、legacy 0.1.0-rc 或 modern 0.1.2+",
+        )
+        web_token: str = Field(
+            default="",
+            description="modern DSH Web 进程 token（dsh web 输出 URL 中 ?token= 的值）；"
+            "留空时由自动启动的 Web 进程输出中提取",
+        )
         auto_start_web: bool = Field(
             default=True,
             description="连接失败时是否自动启动 Web profile",

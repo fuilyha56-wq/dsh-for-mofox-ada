@@ -54,7 +54,7 @@ class DshAdapterPlugin(BasePlugin):
 
     plugin_name = "dsh_adapter"
     plugin_description = "DeepSeek Harness 全能力适配器"
-    plugin_version = "1.0.0"
+    plugin_version = "1.1.0"
     configs = [DshBridgeConfig]
 
     def __init__(self, config: DshBridgeConfig | None = None) -> None:
@@ -69,6 +69,8 @@ class DshAdapterPlugin(BasePlugin):
                 dsh_home=self._resolve_path(bridge.dsh_home),
                 default_workspace=self._resolve_path(bridge.default_workspace),
                 web_base_url=bridge.web_base_url,
+                protocol_mode=bridge.protocol_mode,
+                web_token=bridge.web_token,
                 default_timeout=bridge.default_timeout_seconds,
                 max_timeout=bridge.max_timeout_seconds,
                 max_response_bytes=bridge.max_response_bytes,
@@ -141,7 +143,7 @@ class DshAdapterPlugin(BasePlugin):
                 )
                 logger.info(f"DSH Web 已就绪: {result['host']}")
             else:
-                result = await self.runtime.client.call_async("host.describe", {})
+                result = await self.runtime.protocol.call("host.describe", {})
                 logger.info(f"DSH Web 探测结果: {result.to_dict()}")
         except Exception as exc:
             logger.warning(f"DSH Web 当前不可用，CLI 与数据通道仍可使用: {exc}")

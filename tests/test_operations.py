@@ -72,6 +72,16 @@ class ModelRpcClient:
             "hasDocument": True,
         }
 
+    async def call(self, method: str, payload: dict[str, Any]) -> FakeRpcResult:
+        """协议层统一调用：与 legacy call_async 同语义。"""
+
+        return await self.call_async(method, payload)
+
+    async def respond(self, rpc_id: str, result: dict[str, Any]) -> dict[str, Any]:
+        """协议层回传桩。"""
+
+        raise AssertionError("unexpected respond call")
+
     async def call_async(self, method: str, payload: dict[str, Any]) -> FakeRpcResult:
         """返回模型目录或模拟模型切换结果。"""
 
@@ -115,6 +125,7 @@ async def test_model_list_uses_host_catalog_without_session_id(tmp_path: Path) -
     dispatcher = make_dispatcher(tmp_path)
     client = ModelRpcClient()
     dispatcher.runtime.client = client  # type: ignore[assignment]
+    dispatcher.runtime.protocol = client  # type: ignore[assignment]
 
     response = await dispatcher.execute("model_list")
     await dispatcher.runtime.close()
@@ -211,6 +222,7 @@ async def test_model_switch_resolves_provider_and_validates_reasoning(
     dispatcher = make_dispatcher(tmp_path)
     client = ModelRpcClient()
     dispatcher.runtime.client = client  # type: ignore[assignment]
+    dispatcher.runtime.protocol = client  # type: ignore[assignment]
 
     response = await dispatcher.execute(
         "model_switch",
@@ -248,6 +260,7 @@ async def test_preset_switch_resolves_display_name_and_uses_agent_preset_rpc(
     dispatcher = make_dispatcher(tmp_path)
     client = ModelRpcClient()
     dispatcher.runtime.client = client  # type: ignore[assignment]
+    dispatcher.runtime.protocol = client  # type: ignore[assignment]
 
     listed = await dispatcher.execute("preset_list")
     switched = await dispatcher.execute(

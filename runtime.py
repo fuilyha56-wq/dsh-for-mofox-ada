@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 import os
 import re
 import shutil
@@ -26,6 +25,7 @@ from src.kernel.concurrency import get_task_manager
 from src.kernel.concurrency.task_info import TaskInfo
 
 from .client import DshRpcClient, DshTransportError
+from .protocol import DshProtocolClient, ProtocolMode
 
 _PROCESS_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _logger = get_logger("dsh_adapter.runtime", display="DSH Adapter Runtime")
@@ -39,6 +39,8 @@ class DshRuntimeOptions:
     dsh_home: Path = Path.home() / ".dsh"
     default_workspace: Path = Path.cwd()
     web_base_url: str = "http://127.0.0.1:18948"
+    protocol_mode: str = "auto"
+    web_token: str = ""
     default_timeout: float = 300.0
     max_timeout: float = 3600.0
     max_response_bytes: int = 8 * 1024 * 1024
@@ -170,6 +172,14 @@ class DshBridgeRuntime:
             base_url=options.web_base_url,
             timeout=options.default_timeout,
             max_response_bytes=options.max_response_bytes,
+        )
+        normalized_mode: ProtocolMode = "auto"  # type: ignore[assignment]
+        if options.protocol_mode in {"auto", "legacy", "modern"}:
+            normalized_mode = options.protocol_mode  # type: ignore[assignment]
+        self.protocol = DshProtocolClient(
+            self.client,
+            protocol_mode=normalized_mode,
+            auth_token=options.web_token,
         )
         self._task_manager = get_task_manager()
         self._processes: dict[str, ManagedProcess] = {}
@@ -393,7 +403,7 @@ class DshBridgeRuntime:
         """确保配置的 DSH Web profile 正在运行。"""
 
         try:
-            probe = await self.client.call_async("host.describe", {})
+            probe = await self.protocol.call("host.describe", {})
             if probe.ok:
                 return {"started": False, "host": probe.to_dict()}
         except DshTransportError:
@@ -416,9 +426,12 @@ class DshBridgeRuntime:
         )
         deadline = time.monotonic() + start_timeout
         last_error: Exception | None = None
+        token_harvested = False
         while time.monotonic() < deadline:
+            if not token_harvested:
+                token_harvested = self._harvest_web_token("dsh-web")
             try:
-                probe = await self.client.call_async("host.describe", {})
+                probe = await self.protocol.call("host.describe", {})
                 if probe.ok:
                     return {"started": True, "host": probe.to_dict()}
             except DshTransportError as exc:
@@ -430,6 +443,29 @@ class DshBridgeRuntime:
             await asyncio.sleep(0.2)
         await self.stop_process("dsh-web")
         raise TimeoutError(f"等待 DSH Web 就绪超时: {last_error}")
+
+    _WEB_TOKEN_RE = re.compile(r"[?&]token=([A-Za-z0-9_.\-~]+)")
+
+    def _harvest_web_token(self, process_id: str) -> bool:
+        """从 DSH Web 进程输出中提取进程 token 并注入协议层。
+
+        modern 代 ``dsh web`` 会在 stdout 打印带 ``?token=`` 的就绪 URL；
+        legacy 代没有该输出，此函数静默返回。
+        """
+
+        record = self._processes.get(process_id)
+        if record is None:
+            return False
+        for entry in record.output:
+            match = self._WEB_TOKEN_RE.search(entry.text)
+            if match is not None:
+                token = match.group(1)
+                self.protocol.set_auth_token(token)
+                _logger.info(
+                    "已从 DSH Web 输出提取进程 token，modern 认证已就绪"
+                )
+                return True
+        return False
 
     async def start_event_stream(self, name: str) -> dict[str, Any]:
         """启动 ``mux`` 或 ``host`` WebSocket 事件订阅。"""
@@ -737,23 +773,12 @@ class DshBridgeRuntime:
     async def _event_stream_loop(self, state: EventStreamState) -> None:
         """连接并自动重连 DSH 下行 WebSocket 事件流。"""
 
-        path = f"/api/events.{state.name}"
         while not state.stopping:
             try:
                 _logger.info(f"DSH {state.name} WebSocket 事件流已连接")
-                async for raw in self.client.stream_events(path):
+                async for message in self.protocol.stream_events(state.name):
                     if state.stopping:
                         return
-                    try:
-                        message = json.loads(raw)
-                        if not isinstance(message, dict):
-                            raise ValueError("事件顶层不是对象")
-                    except (json.JSONDecodeError, ValueError) as exc:
-                        message = {
-                            "type": "bridge/decode-error",
-                            "error": str(exc),
-                            "raw": raw,
-                        }
                     await self._append_event(state, message)
                 if not state.stopping:
                     _logger.warning(

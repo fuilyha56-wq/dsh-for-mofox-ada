@@ -44,6 +44,12 @@ class _LifecycleRuntime:
             "mux": {"name": "mux", "running": True},
             "host": {"name": "host", "running": True},
         }
+        self.protocol = AsyncMock()
+        self.protocol.call.return_value = DshRpcResult(
+            rpc_id="host-rpc",
+            ok=True,
+            value={"version": "0.1.0-rc.6"},
+        )
         self.client = AsyncMock()
         self.client.call_async.return_value = DshRpcResult(
             rpc_id="host-rpc",
@@ -136,7 +142,7 @@ async def test_reject_policy_auto_rejects_new_approval_once() -> None:
 
     sink = AsyncMock()
     runtime = _LifecycleRuntime()
-    runtime.client.respond = AsyncMock(return_value={"accepted": True})
+    runtime.protocol.respond = AsyncMock(return_value={"accepted": True})
     registry = DshInteractionRegistry(load_func=_load_empty, save_func=_save_memory)
     responder = DshInteractionResponder(
         runtime, registry, approval_policy="reject"
@@ -157,7 +163,7 @@ async def test_reject_policy_auto_rejects_new_approval_once() -> None:
     await adapter._handle_runtime_event(event)
     await adapter._handle_runtime_event(event)
 
-    runtime.client.respond.assert_awaited_once_with(
+    runtime.protocol.respond.assert_awaited_once_with(
         "approval-rpc",
         {
             "ok": True,
@@ -448,7 +454,7 @@ async def test_adapter_lifecycle_registers_before_streams_and_unloads_in_order()
         "listener:remove:listener-1",
     ]
     assert runtime.client.aclose.await_count == 0
-    probe = await runtime.client.call_async("host.describe", {})
+    probe = await runtime.protocol.call("host.describe", {})
     assert probe.ok is True
 
 
@@ -584,14 +590,14 @@ async def test_health_check_rejects_business_and_transport_failures() -> None:
         runtime=runtime,
         interaction_registry=registry,
     )
-    runtime.client.call_async.return_value = DshRpcResult(
+    runtime.protocol.call.return_value = DshRpcResult(
         rpc_id="host-rpc",
         ok=False,
         error={"code": "unavailable"},
     )
     assert await adapter.health_check() is False
 
-    runtime.client.call_async.side_effect = RuntimeError("connection lost")
+    runtime.protocol.call.side_effect = RuntimeError("connection lost")
     assert await adapter.health_check() is False
 
 
@@ -620,7 +626,7 @@ async def test_outgoing_text_prompts_idle_dsh_session() -> None:
         runtime=runtime,
         interaction_registry=registry,
     )
-    runtime.client.call_async.return_value = DshRpcResult(
+    runtime.protocol.call.return_value = DshRpcResult(
         rpc_id="prompt-rpc",
         ok=True,
         value={"queued": True},
@@ -629,14 +635,15 @@ async def test_outgoing_text_prompts_idle_dsh_session() -> None:
     result = await adapter._send_platform_message(_make_outgoing_envelope())
 
     assert result.success is True
-    runtime.client.call_async.assert_awaited_once_with(
-        "session.prompt",
-        {
-            "sessionId": "session-1",
-            "mode": "queue",
-            "content": [{"type": "text", "text": "继续执行并汇报结果"}],
-        },
-    )
+    runtime.protocol.call.assert_awaited_once()
+    prompted_method, prompted_payload = runtime.protocol.call.await_args.args
+    assert prompted_method == "session.prompt"
+    assert prompted_payload["sessionId"] == "session-1"
+    assert prompted_payload["mode"] == "queue"
+    assert prompted_payload["content"] == [
+        {"type": "text", "text": "继续执行并汇报结果"}
+    ]
+    assert isinstance(prompted_payload["requestId"], str) and prompted_payload["requestId"]
 
 
 @pytest.mark.asyncio
@@ -658,13 +665,13 @@ async def test_outgoing_text_is_blocked_when_session_has_pending_interaction() -
             questions=[],
         )
     )
-    runtime.client.call_async.reset_mock()
+    runtime.protocol.call.reset_mock()
 
     result = await adapter._send_platform_message(_make_outgoing_envelope())
 
     assert result.success is False
     assert "dsh_respond" in (result.error or "")
-    runtime.client.call_async.assert_not_awaited()
+    runtime.protocol.call.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -709,7 +716,7 @@ async def test_outgoing_text_rejects_invalid_target_or_segments(
 
     assert result.success is False
     assert expected_error in (result.error or "")
-    runtime.client.call_async.assert_not_awaited()
+    runtime.protocol.call.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -724,7 +731,7 @@ async def test_outgoing_text_maps_dsh_business_failure_to_send_result() -> None:
         runtime=runtime,
         interaction_registry=registry,
     )
-    runtime.client.call_async.return_value = DshRpcResult(
+    runtime.protocol.call.return_value = DshRpcResult(
         rpc_id="prompt-rpc",
         ok=False,
         error={"code": "session-busy", "message": "waiting for tool"},
@@ -753,7 +760,7 @@ async def test_outgoing_text_uses_stable_defaults_for_incomplete_dsh_error() -> 
         runtime=runtime,
         interaction_registry=registry,
     )
-    runtime.client.call_async.return_value = DshRpcResult(
+    runtime.protocol.call.return_value = DshRpcResult(
         rpc_id="prompt-rpc",
         ok=False,
         error={},
@@ -777,7 +784,7 @@ async def test_outgoing_text_maps_transport_exception_to_failure() -> None:
         runtime=runtime,
         interaction_registry=registry,
     )
-    runtime.client.call_async.side_effect = RuntimeError("network down")
+    runtime.protocol.call.side_effect = RuntimeError("network down")
 
     result = await adapter._send_platform_message(_make_outgoing_envelope())
 

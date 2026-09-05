@@ -7,8 +7,102 @@ from typing import Any, Literal
 
 RpcRisk = Literal["read", "write", "privileged", "secret"]
 
-CATALOG_DSH_VERSION = "0.1.0-rc.6"
+CATALOG_DSH_VERSION = "0.1.0-rc.6 / 0.1.2-rc.1"
+CATALOG_DSH_VERSIONS: tuple[dict[str, str], ...] = (
+    {
+        "dialect": "legacy",
+        "dsh_versions": "0.1.0-rc.x（含 0.1.0-rc.6）",
+        "transport": "POST /api/<dotted.method>，payload 为扁平业务参数",
+        "event_streams": "WebSocket /api/events.mux 与 /api/events.host",
+        "respond": "POST /api/respond",
+        "auth": "默认无认证",
+    },
+    {
+        "dialect": "modern",
+        "dsh_versions": "0.1.2-alpha.2+（含 0.1.2-alpha.5、0.1.2-rc.1）",
+        "transport": "POST /api/<namespace>/<method>，payload 为 {args:{...}} 具名参数",
+        "event_streams": "WebSocket /api/remote.mux（$events 逻辑流）",
+        "respond": "POST /api/$events/result",
+        "auth": "进程 token（根 URL ?token= 换 dsh-auth Cookie）",
+    },
+)
 RPC_RISKS: tuple[RpcRisk, ...] = ("read", "write", "privileged", "secret")
+
+#: modern 代里方法或参数名发生变化的映射（点分统一名 -> modern 真名）。
+METHOD_RENAMES_MODERN: dict[str, str] = {
+    "subagent.list": "subagents/list",
+    "subagent.prompt": "subagents/prompt",
+    "subagent.interrupt": "subagents/interruptByParent",
+    "subagent.history": "session/page",
+    "workspace.list": "workspace/follow",
+    "skill.list": "skills/list",
+    "agentPreset.list": "agentPresets/list",
+    "agentPreset.select": "agentPresets/select",
+    "agentPreset.read": "agentPresets/read",
+    "agentPreset.copy": "agentPresets/copy",
+    "agentPreset.remove": "agentPresets/deletePreset",
+    "agentPreset.openDocument": "settings/openAgentPresetDirectory",
+    "goal.create": "goals/create",
+    "goal.edit": "goals/edit",
+    "goal.pause": "goals/pause",
+    "goal.resume": "goals/resume",
+    "goal.complete": "goals/complete",
+    "goal.clear": "goals/clear",
+    "settings.openDocument": "settings/openSettingsDocument",
+    "llm.providers": "llm/listProviders",
+    "llm.models": "llm/listConfigurableProviders",
+    "llm.discoverModels": "llm/discoverModels",
+    "credentials.describe": "credentials/describe",
+    "credentials.set": "credentials/set",
+    "credentials.unset": "credentials/unset",
+    "settings.describe": "settings/describe",
+    "settings.update": "settings/update",
+    "settings.replace": "settings/replace",
+    "settings.mutate": "settings/mutate",
+    "session.list": "session/list",
+    "session.search": "session/search",
+    "session.create": "session/create",
+    "session.history": "session/page",
+    "session.models": "session/modelCatalog",
+    "session.selectModel": "session/selectModel",
+    "session.rename": "session/rename",
+    "session.fork": "session/fork",
+    "session.prompt": "session/prompt",
+    "session.attachment": "session/attachment",
+    "session.updateQueue": "session/updateQueue",
+    "session.cancel": "session/cancel",
+}
+
+#: modern 代新增且无 legacy 对应物的方法。
+MODERN_ONLY_METHODS: tuple[str, ...] = (
+    "commands/execute",
+    "commands/list",
+    "directoryPicker/pick",
+    "directoryPicker/list",
+    "directoryPicker/createDirectory",
+    "fileReferences/list",
+    "messageFeedback/list",
+    "messageFeedback/put",
+    "messageFeedback/delete",
+    "pluginInventory/list",
+    "session/control",
+    "session/follow",
+    "session/page",
+    "session/openWorkspacePath",
+    "session/canOpenWorkspacePath",
+    "sessionReferenceResolver/candidates",
+    "settings/canOpenAgentPresetDirectory",
+    "workspace/follow",
+)
+
+#: legacy 代存在但 modern 代已移除的方法。
+LEGACY_ONLY_METHODS: tuple[str, ...] = (
+    "host.describe",
+    "host.pickDirectory",
+    "host.listDirectory",
+    "host.createDirectory",
+    "host.openPath",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -459,9 +553,12 @@ def query_rpc_catalog(
             raise ValueError(f"当前目录没有 RPC 方法: {normalized_method}")
         return {
             "dsh_version": CATALOG_DSH_VERSION,
+            "dsh_versions": [dict(item) for item in CATALOG_DSH_VERSIONS],
             "method_count": len(RPC_METHOD_SPECS),
             "method": spec.to_dict(),
-            "forward_compatible": "rpc_call 和 dsh_rpc 不限制目录方法名",
+            "modern_endpoint": METHOD_RENAMES_MODERN.get(normalized_method),
+            "forward_compatible": "rpc_call 和 dsh_rpc 不限制目录方法名；"
+            "未登记方法在 modern 代按斜杠 endpoint 直发并由 DSH 校验",
             "non_rpc_capabilities": [dict(item) for item in NON_RPC_CAPABILITIES],
         }
 
@@ -479,10 +576,15 @@ def query_rpc_catalog(
 
     result: dict[str, Any] = {
         "dsh_version": CATALOG_DSH_VERSION,
+        "dsh_versions": [dict(item) for item in CATALOG_DSH_VERSIONS],
         "method_count": len(RPC_METHOD_SPECS),
         "selected_count": len(selected),
         "risks": list(RPC_RISKS),
-        "forward_compatible": "rpc_call 和 dsh_rpc 不限制目录方法名",
+        "modern_renames": dict(METHOD_RENAMES_MODERN),
+        "modern_only_methods": list(MODERN_ONLY_METHODS),
+        "legacy_only_methods": list(LEGACY_ONLY_METHODS),
+        "forward_compatible": "rpc_call 和 dsh_rpc 不限制目录方法名；"
+        "未登记方法在 modern 代按斜杠 endpoint 直发并由 DSH 校验",
         "non_rpc_capabilities": [dict(item) for item in NON_RPC_CAPABILITIES],
     }
     if include_details or normalized_domain or normalized_risk:

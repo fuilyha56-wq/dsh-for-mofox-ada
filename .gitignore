@@ -22,3 +22,7 @@ dist/
 *.log
 .DS_Store
 Thumbs.db
+
+# Runtime data / media cache / logs (added by DSH 2026-08-19)
+data/
+media_cache/

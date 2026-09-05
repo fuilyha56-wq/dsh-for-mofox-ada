@@ -4,9 +4,26 @@
 
 `dsh_adapter` 让 Neo-MoFox 调用和管理本机 DeepSeek Harness。插件不会复刻 DSH
 内部能力，而是完整保留 DSH 官方边界：任意一元 RPC、同源 HTTP、CLI 参数、
-profile、长期进程、HTTP SSE 下行事件和 `DSH_HOME` 数据。
+profile、长期进程、下行事件和 `DSH_HOME` 数据。
 
-当前发布版本：`1.0.0`。
+当前发布版本：`1.1.0`。
+
+## 双版本协议支持
+
+适配器内置两代 DSH Web 协议并自动探测（`bridge.protocol_mode = "auto"`）：
+
+| | legacy（0.1.0-rc.x） | modern（0.1.2-alpha/rc） |
+| --- | --- | --- |
+| RPC 路由 | `POST /api/session.list`（点分） | `POST /api/session/list`（斜杠） |
+| payload | 扁平业务参数 | `{"args": {...}}` 具名参数包装 |
+| 事件流 | `/api/events.mux` 与 `/api/events.host` | `/api/remote.mux`（`$events` 逻辑流） |
+| 交互回传 | `POST /api/respond` | `POST /api/$events/result` |
+| 认证 | 默认无 | 进程 token（`?token=` 换 `dsh-auth` Cookie） |
+
+已实测互通版本：`0.1.0-rc.6`、`0.1.2-alpha.2`、`0.1.2-alpha.5`、`0.1.2-rc.1`
+（npm 上不存在 `0.1.2-alpha.1`，alpha 系列自 `alpha.2` 起发布，协议同源）。
+modern 服务需在 `bridge.web_token` 填入 `dsh web` 输出 URL 中 `?token=` 的值；
+若由适配器自动启动 Web，token 会从进程输出中自动提取。
 
 ## 安装
 
@@ -72,6 +89,8 @@ dsh_command = "dsh"
 dsh_home = "~/.dsh"
 default_workspace = "."
 web_base_url = "http://127.0.0.1:18948"
+protocol_mode = "auto"
+web_token = ""
 auto_start_web = true
 start_event_streams = true
 
@@ -97,8 +116,9 @@ persist_pending_requests = true
 `auto_start_web = true` 时由插件启动。插件卸载时只清理由插件自己管理的进程。
 
 `interaction.enabled = true` 且 `bridge.start_event_streams = true` 时，原生 Adapter
-负责先注册 Runtime listener、再订阅 `GET /api/events.mux` 与
-`GET /api/events.host` 两条 HTTP SSE 流。每个 DSH `sessionId` 都是一个
+负责先注册 Runtime listener、再按代际订阅下行事件流：legacy 订阅
+`/api/events.mux` 与 `/api/events.host` 两条 WebSocket 流，modern 统一订阅
+`/api/remote.mux` 的 `$events` 逻辑流。每个 DSH `sessionId` 都是一个
 `platform=dsh` 的独立 Neo-MoFox 私聊流；关闭 interaction 不影响现有 CLI、RPC、Router
 或 Service 能力。
 
