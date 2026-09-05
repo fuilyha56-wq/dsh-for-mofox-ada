@@ -54,7 +54,7 @@ class DshAdapterPlugin(BasePlugin):
 
     plugin_name = "dsh_adapter"
     plugin_description = "DeepSeek Harness 全能力适配器"
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.0"
     configs = [DshBridgeConfig]
 
     def __init__(self, config: DshBridgeConfig | None = None) -> None:
@@ -71,6 +71,7 @@ class DshAdapterPlugin(BasePlugin):
                 web_base_url=bridge.web_base_url,
                 protocol_mode=bridge.protocol_mode,
                 web_token=bridge.web_token,
+                adopt_external_web=bridge.adopt_external_web,
                 default_timeout=bridge.default_timeout_seconds,
                 max_timeout=bridge.max_timeout_seconds,
                 max_response_bytes=bridge.max_response_bytes,

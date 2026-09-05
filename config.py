@@ -34,6 +34,11 @@ class DshBridgeConfig(BaseConfig):
             description="modern DSH Web 进程 token（dsh web 输出 URL 中 ?token= 的值）；"
             "留空时由自动启动的 Web 进程输出中提取",
         )
+        adopt_external_web: bool = Field(
+            default=True,
+            description="复用已运行的 DSH Web 时是否接管其生命周期"
+            "（MoFox 关闭时一并终止；false 则保留外部 DSH 继续运行）",
+        )
         auto_start_web: bool = Field(
             default=True,
             description="连接失败时是否自动启动 Web profile",

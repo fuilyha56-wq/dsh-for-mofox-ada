@@ -31,6 +31,50 @@ _PROCESS_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _logger = get_logger("dsh_adapter.runtime", display="DSH Adapter Runtime")
 
 
+class _AttachedProcessStub:
+    """接管外部 PID 的伪进程对象（pid/returncode/wait/terminate 接口）。
+
+    Windows 侧持有 ``OpenProcess`` 句柄（同步等待 + 终止权限），供
+    ``_attached_alive`` 与 ``_terminate`` 使用；POSIX 侧仅存 PID，
+    存活探测与终止走 ``os.kill``/``os.killpg``。
+    """
+
+    def __init__(self, pid: int, handle: int | None) -> None:
+        """保存 PID 与可选句柄。"""
+
+        self.pid = pid
+        self._handle = handle
+        self.returncode: int | None = None
+
+    async def wait(self) -> int:
+        """立即返回当前退出码（attach 进程由轮询监控更新）。"""
+
+        return self.returncode if self.returncode is not None else 0
+
+    def terminate(self) -> None:
+        """按平台终止进程（Windows 句柄 / POSIX kill）。"""
+
+        if os.name == "nt":
+            if not self._handle:
+                return
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32.TerminateProcess(ctypes.c_void_p(self._handle), 1)
+        else:
+            try:
+                import signal
+
+                os.kill(self.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    def kill(self) -> None:
+        """强制终止（与 terminate 同路径）。"""
+
+        self.terminate()
+
+
 @dataclass(frozen=True, slots=True)
 class DshRuntimeOptions:
     """保存不依赖 MoFox 配置模型的运行时选项。"""
@@ -41,6 +85,7 @@ class DshRuntimeOptions:
     web_base_url: str = "http://127.0.0.1:18948"
     protocol_mode: str = "auto"
     web_token: str = ""
+    adopt_external_web: bool = True
     default_timeout: float = 300.0
     max_timeout: float = 3600.0
     max_response_bytes: int = 8 * 1024 * 1024
@@ -102,7 +147,11 @@ class OutputEntry:
 
 @dataclass(slots=True)
 class ManagedProcess:
-    """保存一个长期 DSH 子进程及其有界输出。"""
+    """保存一个长期 DSH 子进程及其有界输出。
+
+    ``attached`` 标记该进程不是本运行时拉起的（仅接管共生命周期钩子，
+    不读写其 stdio）；``managed_by_runtime`` 标记关闭 MoFox 时是否随行杀。
+    """
 
     process_id: str
     argv: list[str]
@@ -110,6 +159,8 @@ class ManagedProcess:
     process: asyncio.subprocess.Process
     started_at: str
     output_limit: int
+    attached: bool = False
+    managed_by_runtime: bool = True
     output: deque[OutputEntry] = field(default_factory=deque)
     output_bytes: int = 0
     next_sequence: int = 1
@@ -129,6 +180,8 @@ class ManagedProcess:
             "started_at": self.started_at,
             "running": self.process.returncode is None,
             "exit_code": self.process.returncode,
+            "attached": self.attached,
+            "managed_by_runtime": self.managed_by_runtime,
             "next_sequence": self.next_sequence,
             "dropped_through": self.dropped_through,
             "retained_output_bytes": self.output_bytes,
@@ -289,8 +342,14 @@ class DshBridgeRuntime:
         *,
         cwd: str | None = None,
         environment: dict[str, str] | None = None,
+        new_console: bool = False,
     ) -> dict[str, Any]:
-        """启动一个可持续交互的 DSH profile 或命令。"""
+        """启动一个可持续交互的 DSH profile 或命令。
+
+        ``new_console=True``（仅 Windows）在独立 PowerShell 窗口中运行，
+        便于观察与手动操作；此时进程不接管 stdio（输出在窗口里），
+        关闭 MoFox 时仍会进程树强杀。
+        """
 
         self._ensure_open()
         self._validate_process_id(process_id)
@@ -302,6 +361,23 @@ class DshBridgeRuntime:
 
         argv = self.build_argv(self._normalize_arguments(arguments))
         working_directory = self._resolve_workspace(cwd)
+        if new_console and os.name == "nt":
+            process = await self._spawn_console(argv, working_directory, environment)
+            record = ManagedProcess(
+                process_id=process_id,
+                argv=argv,
+                cwd=str(working_directory),
+                process=process,
+                started_at=datetime.now(UTC).isoformat(),
+                output_limit=self.options.process_output_bytes,
+            )
+            self._processes[process_id] = record
+            record.monitor_task = self._task_manager.create_task(
+                self._monitor_console_process(record),
+                name=f"dsh-adapter-{process_id}-monitor",
+                daemon=True,
+            )
+            return record.status()
         process = await self._spawn(argv, working_directory, environment)
         record = ManagedProcess(
             process_id=process_id,
@@ -334,6 +410,52 @@ class DshBridgeRuntime:
             daemon=True,
         )
         return record.status()
+
+    async def _monitor_console_process(self, record: ManagedProcess) -> None:
+        """轮询独立窗口进程的存活状态。"""
+
+        while self._attached_alive(record):
+            await asyncio.sleep(1.0)
+        record.process.returncode = -1  # type: ignore[assignment]
+        async with record.condition:
+            record.condition.notify_all()
+
+    async def _spawn_console(
+        self,
+        argv: list[str],
+        cwd: Path,
+        environment: dict[str, str] | None,
+    ) -> asyncio.subprocess.Process:
+        """在独立 PowerShell 窗口启动 DSH（仅 Windows）。
+
+        窗口标题携带 process 信息便于识别；进程仍归 MoFox 生命周期管理，
+        MoFox 关闭或 process_stop 时整树终止。
+        """
+
+        env = os.environ.copy()
+        env["DSH_HOME"] = str(self.options.dsh_home.expanduser().resolve())
+        if environment:
+            env.update({str(key): str(value) for key, value in environment.items()})
+        command_line = subprocess.list2cmdline(argv)
+        title = "DSH (managed by Neo-MoFox)"
+        powershell = shutil.which("pwsh") or shutil.which("powershell")
+        launcher = [
+            powershell or "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy", "Bypass",
+            "-Command",
+            f"$Host.UI.RawUI.WindowTitle='{title}'; & {command_line}",
+        ]
+        return await asyncio.create_subprocess_exec(
+            *launcher,
+            cwd=str(cwd),
+            env=env,
+            creationflags=subprocess.CREATE_NEW_CONSOLE
+            | subprocess.CREATE_NEW_PROCESS_GROUP,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.DEVNULL,
+        )
 
     async def write_process(self, process_id: str, text: str) -> dict[str, Any]:
         """向长期 DSH 进程的标准输入写入文本。"""
@@ -391,7 +513,7 @@ class DshBridgeRuntime:
         return [record.status() for record in self._processes.values()]
 
     async def stop_process(self, process_id: str) -> dict[str, Any]:
-        """终止一个由桥管理的 DSH 进程。"""
+        """终止一个由桥管理的 DSH 进程（含进程树）。"""
 
         record = self._get_process(process_id)
         await self._terminate(record.process)
@@ -399,20 +521,182 @@ class DshBridgeRuntime:
             await asyncio.gather(record.monitor_task.task, return_exceptions=True)
         return record.status()
 
+    async def attach_process(
+        self,
+        process_id: str,
+        pid: int,
+        *,
+        manage_lifecycle: bool = True,
+    ) -> dict[str, Any]:
+        """接管一个已在运行的 DSH 进程。
+
+        通过 PID 把外部启动的 DSH（例如用户自己开的 PowerShell 终端里的
+        ``dsh web``）纳入桥管理：``manage_lifecycle=True`` 时 MoFox 关闭
+        会一并终止它（进程树强杀）；``False`` 时仅登记监控、不动其生命周期。
+        attach 的进程不接管 stdio——输出仍走它自己的终端。
+        """
+
+        self._ensure_open()
+        self._validate_process_id(process_id)
+        if pid <= 0:
+            raise ValueError("pid 必须是正整数")
+        existing = self._processes.get(process_id)
+        if existing is not None and existing.process.returncode is None:
+            raise ValueError(f"进程已存在: {process_id}")
+        if existing is not None:
+            self._processes.pop(process_id)
+        for record in self._processes.values():
+            if record.process.pid == pid and record.process.returncode is None:
+                raise ValueError(f"PID {pid} 已被进程 {record.process_id!r} 接管")
+
+        probe = await self._find_process_command_line(pid)
+        process = self._open_existing_process(pid)
+        record = ManagedProcess(
+            process_id=process_id,
+            argv=probe["argv"],
+            cwd=probe.get("cwd", ""),
+            process=process,
+            started_at=datetime.now(UTC).isoformat(),
+            output_limit=self.options.process_output_bytes,
+            attached=True,
+            managed_by_runtime=manage_lifecycle,
+        )
+        self._processes[process_id] = record
+        record.monitor_task = self._task_manager.create_task(
+            self._monitor_process(record),
+            name=f"dsh-adapter-{process_id}-monitor",
+            daemon=True,
+        )
+        _logger.info(
+            f"已接管外部 DSH 进程 pid={pid} "
+            f"(manage_lifecycle={manage_lifecycle})"
+        )
+        return record.status()
+
+    async def detach_process(self, process_id: str) -> dict[str, Any]:
+        """解除接管：从桥注销进程，不终止它。"""
+
+        record = self._get_process(process_id)
+        status = record.status()
+        if record.monitor_task is not None and record.monitor_task.task is not None:
+            record.monitor_task.task.cancel()
+            await asyncio.gather(
+                record.monitor_task.task, return_exceptions=True
+            )
+        self._processes.pop(process_id, None)
+        _logger.info(f"已解除接管 DSH 进程: {process_id}")
+        return status
+
+    def _open_existing_process(self, pid: int) -> asyncio.subprocess.Process:
+        """以接管模式打开一个已有 PID（Windows 句柄 / POSIX 伪进程）。
+
+        返回一个满足 ``ManagedProcess`` 所需接口（pid/returncode/wait/
+        terminate）的伪 Process 对象；真实生命周期操作走进程树强杀。
+        """
+
+        if os.name == "nt":
+            import ctypes
+
+            SYNCHRONIZE = 0x00100000
+            PROCESS_TERMINATE = 0x0001
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(
+                SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                False,
+                pid,
+            )
+            if not handle:
+                raise PermissionError(
+                    f"无法打开 PID {pid}（可能已退出或权限不足）"
+                )
+            stub = _AttachedProcessStub(pid, handle)
+        else:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError as exc:
+                raise PermissionError(f"PID {pid} 不存在") from exc
+            stub = _AttachedProcessStub(pid, None)
+        return stub  # type: ignore[return-value]
+
+    async def _find_process_command_line(self, pid: int) -> dict[str, Any]:
+        """读取一个进程的命令行与工作目录（Windows WMI / POSIX ps）。"""
+
+        if os.name == "nt":
+            query = await asyncio.create_subprocess_exec(
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                (
+                    f"(Get-CimInstance Win32_Process -Filter "
+                    f"'ProcessId={pid}').CommandLine"
+                ),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await query.communicate()
+            command_line = stdout.decode("utf-8", errors="replace").strip()
+            if not command_line:
+                raise PermissionError(f"无法读取 PID {pid} 的命令行（已退出？）")
+            return {"argv": command_line.split(), "cwd": ""}
+        query = await asyncio.create_subprocess_exec(
+            "ps",
+            "-o",
+            "command=",
+            "-p",
+            str(pid),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await query.communicate()
+        command_line = stdout.decode("utf-8", errors="replace").strip()
+        if not command_line:
+            raise PermissionError(f"无法读取 PID {pid} 的命令行（已退出？）")
+        return {"argv": command_line.split(), "cwd": ""}
+
     async def ensure_web(self, start_timeout: float = 30.0) -> dict[str, Any]:
-        """确保配置的 DSH Web profile 正在运行。"""
+        """确保配置的 DSH Web profile 正在运行。
+
+        优先复用已运行的 DSH Web（同端口直接接管为 attach 进程，
+        ``manage_lifecycle=True``——MoFox 关闭时一并结束，修复孤儿占用）。
+        端口被非 DSH 进程占用时抛出可读错误而不是卡死。
+        """
 
         try:
             probe = await self.protocol.call("host.describe", {})
+            if not probe.ok:
+                probe = await self.protocol.call("settings.describe", {})
             if probe.ok:
+                await self._adopt_running_web()
                 return {"started": False, "host": probe.to_dict()}
         except DshTransportError:
             pass
-
         parsed = urlsplit(self.options.web_base_url)
         if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
             raise RuntimeError("自动启动仅支持本机 http DSH Web 地址")
         port = parsed.port or 80
+        orphan = self._find_port_owner_pid(port)
+        if orphan is not None:
+            # 端口被占用但 RPC 探测失败：大概率是上次 MoFox 异常退出留下的
+            # DSH 孤儿。接管它（含生命周期），让它继续服务并被本次关闭回收。
+            try:
+                await self.attach_process("dsh-web", orphan, manage_lifecycle=True)
+                await self.protocol.reset()
+                probe = await self.protocol.call("host.describe", {})
+                if not probe.ok:
+                    probe = await self.protocol.call("settings.describe", {})
+                if probe.ok:
+                    _logger.info(
+                        f"已接管占用端口 {port} 的孤儿 DSH 进程 pid={orphan}"
+                    )
+                    return {"started": False, "adopted_orphan": True, "host": probe.to_dict()}
+            except (PermissionError, DshTransportError) as exc:
+                raise RuntimeError(
+                    f"端口 {port} 被 PID {orphan} 占用且接管失败: {exc}"
+                ) from exc
+            raise RuntimeError(
+                f"端口 {port} 被 PID {orphan} 占用，但无法与其建立 DSH 协议"
+            )
         await self.start_process(
             "dsh-web",
             [
@@ -443,6 +727,71 @@ class DshBridgeRuntime:
             await asyncio.sleep(0.2)
         await self.stop_process("dsh-web")
         raise TimeoutError(f"等待 DSH Web 就绪超时: {last_error}")
+
+    def _find_port_owner_pid(self, port: int) -> int | None:
+        """找到监听本机端口的进程 PID（无匹配返回 None）。"""
+
+        try:
+            if os.name == "nt":
+                query = subprocess.run(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-Command",
+                        (
+                            "(Get-NetTCPConnection -LocalPort "
+                            f"{port} -State Listen -ErrorAction SilentlyContinue)"
+                            ".OwningProcess | Select-Object -First 1"
+                        ),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                raw = query.stdout.strip()
+                return int(raw) if raw.isdigit() else None
+            query = subprocess.run(
+                ["lsof", "-t", "-i", f"TCP:{port}", "-sTCP:LISTEN"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            raw = query.stdout.strip().splitlines()[0] if query.stdout.strip() else ""
+            return int(raw) if raw.isdigit() else None
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+
+    async def _adopt_running_web(self) -> None:
+        """复用已运行的 DSH Web：找到其 PID 并按策略登记。
+
+        ``adopt_external_web=True``（默认）接管其生命周期，保证
+        「MoFox 关闭 → DSH 一并退出」；``False`` 时仅探测复用、不接管
+        （用户自己开的 DSH 在 MoFox 关闭后继续运行）。找不到 PID 时
+        静默跳过（服务可用，只是关闭时无法回收）。
+        """
+
+        if any(
+            record.process_id == "dsh-web"
+            for record in self._processes.values()
+        ):
+            return
+        if not self.options.adopt_external_web:
+            _logger.debug(
+                "adopt_external_web=false：仅复用运行中的 DSH Web，不接管生命周期"
+            )
+            return
+        parsed = urlsplit(self.options.web_base_url)
+        port = parsed.port or 80
+        pid = self._find_port_owner_pid(port)
+        if pid is None or pid == os.getpid():
+            return
+        try:
+            await self.attach_process("dsh-web", pid, manage_lifecycle=True)
+            _logger.info(
+                f"已接管运行中的 DSH Web pid={pid}（MoFox 关闭时将一并终止）"
+            )
+        except (PermissionError, ValueError) as exc:
+            _logger.debug(f"未能接管运行中的 DSH Web pid={pid}: {exc}")
 
     _WEB_TOKEN_RE = re.compile(r"[?&]token=([A-Za-z0-9_.\-~]+)")
 
@@ -670,7 +1019,12 @@ class DshBridgeRuntime:
         return {"path": str(target), "entries": entries, "truncated": truncated}
 
     async def close(self) -> None:
-        """停止所有事件流和长期进程并关闭 HTTP 连接。"""
+        """停止所有事件流，按配置处置进程并关闭 HTTP 连接。
+
+        MoFox 正常关闭时：托管进程（含 attach 且 manage_lifecycle=True 的）
+        走进程树强杀，杜绝 node 子进程存活占用端口；仅登记不管理的
+        attach 进程保留运行。
+        """
 
         if self._closed:
             return
@@ -678,8 +1032,19 @@ class DshBridgeRuntime:
         for name in list(self._event_streams):
             await self.stop_event_stream(name)
         for process_id, record in list(self._processes.items()):
-            if record.process.returncode is None:
+            if record.process.returncode is None and record.managed_by_runtime:
+                _logger.info(
+                    f"MoFox 关闭：终止 DSH 进程 {process_id} "
+                    f"(pid={record.process.pid}, attached={record.attached})"
+                )
                 await self.stop_process(process_id)
+            elif record.attached and not record.managed_by_runtime:
+                _logger.info(
+                    f"MoFox 关闭：保留外部 DSH 进程 {process_id} "
+                    f"(pid={record.process.pid})"
+                )
+                if record.monitor_task is not None and record.monitor_task.task:
+                    record.monitor_task.task.cancel()
         await self.client.close()
 
     async def _spawn(
@@ -705,6 +1070,7 @@ class DshBridgeRuntime:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             creationflags=creationflags,
+            start_new_session=os.name != "nt",
         )
 
     async def _capture_stream(
@@ -764,11 +1130,42 @@ class DshBridgeRuntime:
             record.condition.notify_all()
 
     async def _monitor_process(self, record: ManagedProcess) -> None:
-        """等待长期进程退出并唤醒输出等待者。"""
+        """等待长期进程退出并唤醒输出等待者。
 
-        await record.process.wait()
+        自拉起进程走 ``wait()``；attach 的进程无 asyncio transport，
+        改用存活探测轮询（Windows 检查句柄信号，POSIX kill 0）。
+        """
+
+        if not record.attached:
+            await record.process.wait()
+        else:
+            while self._attached_alive(record):
+                await asyncio.sleep(1.0)
+            record.process.returncode = -1  # type: ignore[assignment]
         async with record.condition:
             record.condition.notify_all()
+
+    @staticmethod
+    def _attached_alive(record: ManagedProcess) -> bool:
+        """探测 attach 的进程是否仍存活。"""
+
+        if os.name == "nt":
+            import ctypes
+
+            handle = getattr(record.process, "_handle", None)
+            if not handle:
+                return False
+            WAIT_TIMEOUT = 0x102
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            return (
+                kernel32.WaitForSingleObject(ctypes.c_void_p(handle), 0)
+                == WAIT_TIMEOUT
+            )
+        try:
+            os.kill(record.process.pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
 
     async def _event_stream_loop(self, state: EventStreamState) -> None:
         """连接并自动重连 DSH 下行 WebSocket 事件流。"""
@@ -845,14 +1242,56 @@ class DshBridgeRuntime:
                 )
 
     async def _terminate(self, process: asyncio.subprocess.Process) -> None:
-        """先温和终止，超时后强制结束子进程。"""
+        """终止进程及其全部子进程（进程树强杀）。
+
+        DSH Web 会派生 Cordis/agent 子进程；单纯 ``terminate()`` 只杀
+        直接子进程，node 子进程会存活并继续占用端口。Windows 用
+        ``taskkill /T``，POSIX 用进程组信号（``_spawn`` 已 setpgid）。
+        """
 
         if process.returncode is not None:
             return
-        process.terminate()
+        pid = process.pid
+        attached_handle = getattr(process, "_handle", None)
+        if os.name == "nt":
+            taskkill = shutil.which("taskkill")
+            if taskkill is not None:
+                tree_kill = await asyncio.create_subprocess_exec(
+                    taskkill,
+                    "/PID",
+                    str(pid),
+                    "/T",
+                    "/F",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(tree_kill.wait(), timeout=10.0)
+                if attached_handle is not None:
+                    process.returncode = -1  # type: ignore[assignment]
+                elif process.returncode is None:
+                    try:
+                        await asyncio.wait_for(process.wait(), timeout=5.0)
+                    except TimeoutError:
+                        process.kill()
+                        await process.wait()
+                return
+        else:
+            import signal
+
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
         try:
             await asyncio.wait_for(process.wait(), timeout=5.0)
         except TimeoutError:
+            if os.name != "nt":
+                try:
+                    import signal
+
+                    os.killpg(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
             process.kill()
             await process.wait()
 

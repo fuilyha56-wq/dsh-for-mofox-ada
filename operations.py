@@ -27,6 +27,8 @@ SUPPORTED_OPERATIONS: tuple[str, ...] = (
     "process_output",
     "process_list",
     "process_stop",
+    "process_attach",
+    "process_detach",
     "event_start",
     "event_stop",
     "event_status",
@@ -95,7 +97,10 @@ class DshOperationDispatcher:
         self._reject_unknown(params, set())
         web: dict[str, Any]
         try:
-            web = (await self.runtime.protocol.call("host.describe", {})).to_dict()
+            probe = await self.runtime.protocol.call("host.describe", {})
+            if not probe.ok:
+                probe = await self.runtime.protocol.call("settings.describe", {})
+            web = probe.to_dict()
         except Exception as exc:
             web = {"ok": False, "transport_error": str(exc)}
         return {
@@ -410,12 +415,39 @@ class DshOperationDispatcher:
     async def _execute_process_start(self, params: dict[str, Any]) -> dict[str, Any]:
         """启动一个长期 DSH 进程。"""
 
-        self._reject_unknown(params, {"process_id", "arguments", "cwd", "environment"})
+        self._reject_unknown(
+            params,
+            {"process_id", "arguments", "cwd", "environment", "new_console"},
+        )
         return await self.runtime.start_process(
             self._required_str(params, "process_id"),
             self._string_list(params.get("arguments"), "arguments"),
             cwd=self._optional_str(params, "cwd"),
             environment=self._string_dict(params.get("environment"), "environment"),
+            new_console=self._bool(params, "new_console", False),
+        )
+
+    async def _execute_process_attach(self, params: dict[str, Any]) -> dict[str, Any]:
+        """接管一个已在运行的 DSH 进程。"""
+
+        self._reject_unknown(
+            params, {"process_id", "pid", "manage_lifecycle"}
+        )
+        pid = params.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            raise ValueError("pid 必须是正整数")
+        return await self.runtime.attach_process(
+            self._required_str(params, "process_id"),
+            pid,
+            manage_lifecycle=self._bool(params, "manage_lifecycle", True),
+        )
+
+    async def _execute_process_detach(self, params: dict[str, Any]) -> dict[str, Any]:
+        """解除接管一个进程（不终止它）。"""
+
+        self._reject_unknown(params, {"process_id"})
+        return await self.runtime.detach_process(
+            self._required_str(params, "process_id")
         )
 
     async def _execute_process_write(self, params: dict[str, Any]) -> dict[str, Any]:

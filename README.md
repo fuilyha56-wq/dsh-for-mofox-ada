@@ -6,7 +6,7 @@
 内部能力，而是完整保留 DSH 官方边界：任意一元 RPC、同源 HTTP、CLI 参数、
 profile、长期进程、下行事件和 `DSH_HOME` 数据。
 
-当前发布版本：`1.1.0`。
+当前发布版本：`1.2.0`。
 
 ## 双版本协议支持
 
@@ -91,6 +91,7 @@ default_workspace = "."
 web_base_url = "http://127.0.0.1:18948"
 protocol_mode = "auto"
 web_token = ""
+adopt_external_web = true
 auto_start_web = true
 start_event_streams = true
 
@@ -112,8 +113,14 @@ max_event_text_characters = 12000
 persist_pending_requests = true
 ```
 
-`web_base_url` 若指向已运行的 DSH Web 服务，插件会直接复用；否则
-`auto_start_web = true` 时由插件启动。插件卸载时只清理由插件自己管理的进程。
+`web_base_url` 若指向已运行的 DSH Web 服务，插件会直接复用，并默认接管其生命周期
+（`bridge.adopt_external_web = true`）：MoFox 关闭时一并终止该 DSH，避免孤儿进程占用
+端口；若你希望 MoFox 关闭后保留自己启动的 DSH，把该项设为 `false`。
+
+MoFox 拉起或接管的 DSH 在关闭时按进程树强杀（Windows `taskkill /T`），不会再出现
+残留 node 子进程或端口占用。需要独立 PowerShell 窗口手动观察 DSH 时，可用
+`process_start` 的 `new_console` 参数；接管任意外部 DSH 进程用 `process_attach`，
+解除接管（不终止）用 `process_detach`。
 
 `interaction.enabled = true` 且 `bridge.start_event_streams = true` 时，原生 Adapter
 负责先注册 Runtime listener、再按代际订阅下行事件流：legacy 订阅

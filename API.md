@@ -25,11 +25,13 @@ HTTP 使用 `POST /api/dsh-adapter/execute`，LLM Action 使用 `operation` 和
 | `respond` | `rpc_id`, `result` | POST `/api/respond`，回答问题或交互请求 |
 | `http_request` | `method`, `path`, `query?`, `headers?`, `json_body?`, `body_base64?` | 请求 DSH 同源任意 HTTP 路径 |
 | `cli_run` | `arguments`, `cwd?`, `stdin?`, `environment?`, `timeout?` | 执行任意 DSH CLI 参数并等待退出 |
-| `process_start` | `process_id`, `arguments`, `cwd?`, `environment?` | 启动长期 DSH profile/命令 |
+| `process_start` | `process_id`, `arguments`, `cwd?`, `environment?`, `new_console?` | 启动长期 DSH profile/命令；`new_console=true`（仅 Windows）在独立 PowerShell 窗口运行，关闭 MoFox 仍会回收 |
 | `process_write` | `process_id`, `text` | 写入长期进程 stdin |
 | `process_output` | `process_id`, `after_sequence?`, `limit?`, `wait_seconds?` | 增量读取 stdout/stderr |
-| `process_list` | 无 | 列出长期进程 |
-| `process_stop` | `process_id` | 停止长期进程 |
+| `process_list` | 无 | 列出长期进程（含 attached/managed_by_runtime 标记） |
+| `process_stop` | `process_id` | 停止长期进程（进程树强杀） |
+| `process_attach` | `process_id`, `pid`, `manage_lifecycle?` | 接管一个已在运行的 DSH 进程（默认 MoFox 关闭时随行终止；`false` 则仅监控） |
+| `process_detach` | `process_id` | 解除接管，不终止进程 |
 | `event_start` | `stream` | 启动 `mux` 或 `host` HTTP SSE 下行流 |
 | `event_stop` | `stream` | 停止事件流 |
 | `event_status` | `stream` | 查询事件流状态 |
