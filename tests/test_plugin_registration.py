@@ -22,14 +22,19 @@ def test_interaction_config_has_safe_defaults_and_rejects_invalid_modes() -> Non
 
     assert config.interaction.enabled is True
     assert config.interaction.approval_policy == "ask"
-    assert config.interaction.progress_delivery == "aggregate"
+    assert config.interaction.progress_delivery == "immediate"
     assert config.interaction.progress_window_seconds == 2.0
     assert config.interaction.max_event_text_characters == 12000
     assert config.interaction.persist_pending_requests is True
+    assert config.mutual_control.enabled is False
+    assert config.mutual_control.allowed_platforms == []
+    assert config.mutual_control.max_text_characters == 12000
     with pytest.raises(ValidationError):
         DshBridgeConfig(interaction={"approval_policy": "always-allow"})
     with pytest.raises(ValidationError):
         DshBridgeConfig(interaction={"progress_delivery": "raw"})
+    with pytest.raises(ValidationError):
+        DshBridgeConfig(mutual_control={"max_text_characters": 0})
 
 
 def test_interaction_registration_requires_event_stream_ownership() -> None:
@@ -63,7 +68,7 @@ def test_manifest_registers_adapter_and_response_action() -> None:
         for entry in manifest["include"]
     }
 
-    assert manifest["version"] == "1.0.1"
+    assert manifest["version"] == "1.1.0"
     assert len(manifest["include"]) == 12
     assert ("adapter", "dsh_adapter") in includes
     assert ("action", "dsh_respond") in includes
@@ -78,11 +83,21 @@ def test_dsh_bundle_metadata_registers_the_package_patch() -> None:
     patch = (root / "cordis.patch.yml").read_text(encoding="utf-8")
 
     assert package["name"] == "dsh-for-mofox-ada"
-    assert package["version"] == "1.0.1"
+    assert package["version"] == "1.1.0"
     assert package["type"] == "module"
     assert package["main"] == "index.js"
     assert package["dsh"]["bundle"] == {"patch": "./cordis.patch.yml"}
-    assert {"index.js", "cordis.patch.yml"}.issubset(package["files"])
+    assert {"index.js", "mofox-control.js", "cordis.patch.yml"}.issubset(
+        package["files"]
+    )
+    assert package["peerDependencies"]["@deepseek-ai/dsh-tools"] == (
+        "^0.1.0-rc.6 || ^0.2.1-rc.5 || ^0.2.2-alpha.2"
+    )
+    assert package["engines"]["dsh"] == (
+        "^0.1.0-rc.6 || ^0.2.1-rc.5 || ^0.2.2-alpha.2"
+    )
+    assert "enabled: false" in patch
+    assert "name: dsh-for-mofox-ada" in patch
     assert "name: dsh-for-mofox-ada" in patch
 
 

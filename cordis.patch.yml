@@ -1,3 +1,9 @@
 - insert:
     - id: dsh-for-mofox-ada
       name: dsh-for-mofox-ada
+      config:
+        enabled: false
+        mofoxSendUrl: "http://127.0.0.1:8005/api/dsh-adapter/send"
+        sharedToken: ""
+        timeoutMs: 10000
+        maxTextCharacters: 12000

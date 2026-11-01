@@ -563,15 +563,22 @@ def test_progress_events_aggregate_until_window_expiry_then_single_summary() -> 
         make_session_event("tool/result", 7, data={"error": "执行失败"}),
         make_session_event("assistant/message", 8, data={"content": "完整消息"}),
     ]
-    for event in events[:7]:
+    for event in events[:3]:
         rendered = render_dsh_event(event, max_characters=12000)
         assert rendered is not None
         assert rendered.immediate is False
         assert aggregator.add(rendered) == []
+    for event in events[3:]:
+        rendered = render_dsh_event(event, max_characters=12000)
+        assert rendered is not None
+        assert rendered.immediate is True
+        assert aggregator.add(rendered) == [rendered]
     clock.now = 1001.0
     last = render_dsh_event(events[7], max_characters=12000)
     assert last is not None
-    assert aggregator.add(last) == []
+    assert last.immediate is True
+    assert "完整消息" in last.text
+    assert aggregator.add(last) == [last]
     clock.now = 1001.9
     assert aggregator.flush_due(clock.now) == []
     clock.now = 1002.0
@@ -584,10 +591,8 @@ def test_progress_events_aggregate_until_window_expiry_then_single_summary() -> 
     assert summary.immediate is False
     assert summary.requires_response is False
     assert summary.text == (
-        "DSH 进度摘要 (session-1)：共 8 条事件。\n"
-        "assistant/chunk × 3、tool/call × 2、tool/result × 2、assistant/message × 1\n"
-        "工具调用：web_search、file_edit\n"
-        "工具结果：1 成功、1 失败"
+        "DSH 进度摘要 (session-1)：共 3 条事件。\n"
+        "assistant/chunk × 3"
     )
     assert summary.extra == {
         "dsh_session_id": "session-1",
@@ -606,12 +611,9 @@ def test_progress_events_aggregate_until_window_expiry_then_single_summary() -> 
         "sessionId": "session-1",
         "eventCounts": {
             "assistant/chunk": 3,
-            "tool/call": 2,
-            "tool/result": 2,
-            "assistant/message": 1,
         },
-        "tools": ["web_search", "file_edit"],
-        "toolResults": {"ok": 1, "error": 1},
+        "tools": [],
+        "toolResults": {"ok": 0, "error": 0},
     }
     assert "逐 token" not in summary.text
     serialized_summary = json.dumps(summary.raw_message, ensure_ascii=False)
@@ -711,6 +713,63 @@ def test_critical_only_mode_drops_progress_without_delay() -> None:
     assert aggregator.add(turn_end) == [turn_end]
     clock.now = 3000.0
     assert aggregator.flush_due(clock.now) == []
+
+
+def test_latest_harness_message_types_are_forwarded_with_content() -> None:
+    """新版 Harness 的持久化消息类型作为独立事件返回 MoFox。"""
+
+    events = [
+        make_session_event(
+            "user/message",
+            1,
+            data={"content": [{"type": "text", "text": "用户输入"}]},
+        ),
+        make_session_event(
+            "assistant/message",
+            2,
+            data={"message": {"role": "assistant", "content": "助手回答"}},
+        ),
+        make_session_event(
+            "tool/call",
+            3,
+            data={"name": "read", "arguments": '{"path":"a.py"}'},
+        ),
+        make_session_event(
+            "tool/result",
+            4,
+            data={"message": {"role": "tool", "content": "读取完成"}},
+        ),
+    ]
+    expected = ["user/message", "assistant/message", "tool/call", "tool/result"]
+
+    for event, event_type in zip(events, expected, strict=True):
+        rendered = render_dsh_event(event, max_characters=12000)
+        assert rendered is not None
+        assert rendered.immediate is True
+        assert rendered.extra["dsh_session_event_type"] == event_type
+        assert event_type in rendered.text
+        assert rendered.raw_message["payload"]["event"]["type"] == event_type
+
+    assert "用户输入" in render_dsh_event(events[0], 12000).text  # type: ignore[union-attr]
+    assert "助手回答" in render_dsh_event(events[1], 12000).text  # type: ignore[union-attr]
+    assert "read" in render_dsh_event(events[2], 12000).text  # type: ignore[union-attr]
+    assert "读取完成" in render_dsh_event(events[3], 12000).text  # type: ignore[union-attr]
+
+
+def test_immediate_delivery_mode_returns_every_session_event_individually() -> None:
+    """immediate 投递模式不聚合 Harness 的结构与进度事件。"""
+
+    aggregator = DshProgressAggregator(delivery_mode="immediate")
+    rendered = render_dsh_event(
+        make_session_event("step/start", 3, data={"step": 1}),
+        max_characters=12000,
+    )
+
+    assert rendered is not None
+    assert rendered.immediate is False
+    assert aggregator.add(rendered) == [rendered]
+    assert aggregator.flush_due(10**9) == []
+    assert aggregator.flush_session("session-1") is None
 
 
 def test_aggregator_rejects_invalid_delivery_mode_and_window() -> None:

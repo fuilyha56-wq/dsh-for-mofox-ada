@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import re
 import time
 from dataclasses import dataclass, field
@@ -54,7 +55,20 @@ RESPONSE_PAYLOAD_TYPES: frozenset[str] = frozenset(
         "approval/request",
     }
 )
+CONTROL_PAYLOAD_TYPES: frozenset[str] = frozenset(
+    {"session/subscribed", "bridge/stream-ready"}
+)
 TURN_END_EVENT_TYPE = "turn/end"
+MESSAGE_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "system/message",
+        "developer/message",
+        "user/message",
+        "assistant/message",
+        "tool/call",
+        "tool/result",
+    }
+)
 
 #: modern（0.1.2+）$events 逻辑流下发的事件名集合与语义归类。
 #: ``api-session/status`` 参数为 [sessionId, active]；``api-session/error``
@@ -74,7 +88,20 @@ MODERN_PROGRESS_TYPES: frozenset[str] = frozenset(
         "credentials/reference-updated",
         "llm/adapters-updated",
         "settings/document-updated",
+        "session/created",
+        "session/disposed",
+        "session.status",
+        "session.event",
+        "session.query.completed",
+        "subagent.started",
+        "subagent.finished",
     }
+)
+SESSION_SCOPED_EVENT_PREFIXES: tuple[str, ...] = (
+    "api-session/",
+    "session/",
+    "session.",
+    "subagent.",
 )
 EXTRA_WHITELIST: frozenset[str] = frozenset(
     {
@@ -298,7 +325,16 @@ def _render_modern_progress(
     elif isinstance(state, str) and state.strip():
         detail = state.strip()
     else:
-        detail = "-"
+        arguments = payload.get("args")
+        if isinstance(arguments, list):
+            # The session identifier is already shown; retain all other event
+            # arguments so newly added Harness event types remain inspectable.
+            values = arguments[1:] if arguments else []
+            detail = json.dumps(_sanitize(values), ensure_ascii=False)
+        elif isinstance(payload.get("event"), dict):
+            detail = json.dumps(_sanitize(payload["event"]), ensure_ascii=False)
+        else:
+            detail = "-"
     return f"DSH 进度：{payload_type} ({session_id[:16]}…): {detail}"
 
 
@@ -338,6 +374,76 @@ def _render_progress(nested_event: dict[str, Any]) -> str:
     return f"DSH 进度：{event_type}"
 
 
+def _content_text(value: Any) -> str:
+    """把 Harness content blocks 转成可读文本，同时保留非文本段类型。"""
+
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        pieces = [_content_text(item) for item in value]
+        return "\n".join(piece for piece in pieces if piece)
+    if isinstance(value, dict):
+        block_type = value.get("type")
+        text = value.get("text")
+        if isinstance(text, str):
+            return text
+        if block_type in {"image", "audio", "video", "file"}:
+            return f"[{block_type}]"
+        content = value.get("content")
+        if content is not None:
+            return _content_text(content)
+    return ""
+
+
+def _render_session_message(
+    nested_event: dict[str, Any], rpc_id: str, session_id: str
+) -> str:
+    """渲染 Harness 的持久化消息事件并保留其实际文本内容。"""
+
+    event_type = nested_event.get("type")
+    data = nested_event.get("data")
+    if not isinstance(data, dict):
+        data = {}
+    labels = {
+        "system/message": "系统消息",
+        "developer/message": "开发者消息",
+        "user/message": "用户消息",
+        "assistant/message": "助手消息",
+        "tool/call": "工具调用",
+        "tool/result": "工具结果",
+    }
+    label = labels.get(event_type, "消息")
+    lines = [
+        f"DSH {label} [{event_type}] (rpcId: {rpc_id})",
+        f"sessionId: {session_id}",
+    ]
+    message = data.get("message")
+    if not isinstance(message, dict):
+        message = {}
+    if event_type == "tool/call":
+        for key in ("name", "arguments", "callId"):
+            value = data.get(key)
+            if isinstance(value, str) and value:
+                lines.append(f"{key}: {value}")
+    content = _content_text(message.get("content"))
+    if not content:
+        content = _content_text(data.get("content"))
+    if content:
+        lines.append(content)
+    elif event_type not in {"tool/call", "tool/result"}:
+        # Older Harness events may carry the message body under a provider-style
+        # ``stream`` field; retain the typed event as JSON when no plain-text
+        # block can be extracted.
+        safe_data = _sanitize(data)
+        lines.append(json.dumps(safe_data, ensure_ascii=False, sort_keys=True))
+    error = data.get("error")
+    if isinstance(error, dict):
+        reason = error.get("reason")
+        if isinstance(reason, str) and reason:
+            lines.append(f"error: {reason}")
+    return "\n".join(lines)
+
+
 def render_dsh_event(
     event: DshRuntimeEvent, max_characters: int
 ) -> RenderedDshEvent | None:
@@ -348,9 +454,10 @@ def render_dsh_event(
     无 sessionId 的 host/workspace-*、remote-event、stream/error 仅缓冲，
     返回 None。
 
-    仅投递 ``session/event``、明确的交互/代理错误事件和回合结束；例如
-    ``session/subscribed`` 这样的订阅控制帧仅保留在 Runtime 缓冲中，绝不能
-    作为聊天消息或进度摘要投递。
+    投递 Harness Session 消息（system/developer/user/assistant/tool）、交互与
+    错误事件、回合结束，以及带会话 ID 的其他新事件。未知事件的脱敏原始信封仍
+    会保留，方便 MoFox 上游按类型处理。例如 ``session/subscribed`` 这样的
+    订阅控制帧仅保留在 Runtime 缓冲中，绝不能作为聊天消息或进度摘要投递。
 
     ``raw_message`` 为信封的递归脱敏深拷贝，是唯一允许进入 MessageEnvelope
     的脱敏副本；消费方不得退回 Runtime 原 ``event.message``（跨任务安全
@@ -374,11 +481,15 @@ def render_dsh_event(
     session_id = payload.get("sessionId")
     if not isinstance(session_id, str) or not session_id:
         return None
+    if payload_type in CONTROL_PAYLOAD_TYPES:
+        return None
     is_modern_progress = payload_type in MODERN_PROGRESS_TYPES
+    is_session_scoped = payload_type.startswith(SESSION_SCOPED_EVENT_PREFIXES)
     if (
         payload_type != "session/event"
         and payload_type not in IMMEDIATE_PAYLOAD_TYPES
         and not is_modern_progress
+        and not is_session_scoped
     ):
         return None
 
@@ -419,6 +530,9 @@ def render_dsh_event(
     elif payload_type == "host/agent-error":
         text = _render_agent_error(payload, rpc_id, session_id)
         immediate = True
+    elif nested_event is not None and session_event_type in MESSAGE_EVENT_TYPES:
+        text = _render_session_message(nested_event, rpc_id, session_id)
+        immediate = True
     elif nested_event is not None:
         text = _render_progress(nested_event)
         immediate = False
@@ -453,7 +567,7 @@ def render_dsh_event(
     )
 
 
-ProgressDeliveryMode = Literal["aggregate", "critical_only"]
+ProgressDeliveryMode = Literal["aggregate", "immediate", "critical_only"]
 
 
 @dataclass(slots=True)
@@ -521,9 +635,10 @@ class DshProgressAggregator:
     ) -> None:
         """初始化聚合器；delivery_mode 与 window_seconds 非法时抛 ValueError。"""
 
-        if delivery_mode not in ("aggregate", "critical_only"):
+        if delivery_mode not in ("aggregate", "immediate", "critical_only"):
             raise ValueError(
-                f"delivery_mode 必须为 aggregate 或 critical_only: {delivery_mode!r}"
+                "delivery_mode 必须为 aggregate、immediate 或 critical_only: "
+                f"{delivery_mode!r}"
             )
         if (
             isinstance(window_seconds, bool)
@@ -553,6 +668,8 @@ class DshProgressAggregator:
                 if bucket is not None:
                     return [self._make_summary(bucket), rendered]
             return [rendered]
+        if self._delivery_mode == "immediate":
+            return [rendered]
         if self._delivery_mode == "critical_only":
             return []
         bucket = self._buckets.get(rendered.session_id)
@@ -569,7 +686,7 @@ class DshProgressAggregator:
     def flush_due(self, now: float) -> list[RenderedDshEvent]:
         """flush 所有窗口已到期（deadline <= now）的 session 摘要。"""
 
-        if self._delivery_mode == "critical_only":
+        if self._delivery_mode != "aggregate":
             return []
         due_session_ids = [
             session_id
@@ -584,7 +701,7 @@ class DshProgressAggregator:
     def flush_session(self, session_id: str) -> RenderedDshEvent | None:
         """立即取出指定 session 的聚合摘要；无桶或 critical_only 时返回 None。"""
 
-        if self._delivery_mode == "critical_only":
+        if self._delivery_mode != "aggregate":
             return None
         bucket = self._buckets.pop(session_id, None)
         if bucket is None:

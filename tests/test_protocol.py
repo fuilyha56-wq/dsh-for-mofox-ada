@@ -210,6 +210,41 @@ def test_convert_mux_frame_ready_and_emit() -> None:
     )
 
 
+def test_convert_latest_session_event_with_session_object_argument() -> None:
+    """新版 Cordis session/event(session, event) 必须保留事件并提取 session ID。"""
+
+    session_event = {
+        "type": "assistant/message",
+        "seq": 12,
+        "time": 123456789,
+        "data": {
+            "turn": 2,
+            "step": 1,
+            "message": {"role": "assistant", "content": "Harness 回复"},
+        },
+    }
+    converted = convert_mux_frame(
+        {
+            "type": "item",
+            "streamId": "stream-1",
+            "value": {
+                "type": "emit",
+                "event": "session/event",
+                "args": [{"id": "session-latest"}, session_event],
+            },
+        },
+        "stream-a",
+    )
+
+    assert len(converted) == 1
+    assert converted[0]["payload"] == {
+        "type": "session/event",
+        "sessionId": "session-latest",
+        "event": session_event,
+    }
+    assert converted[0]["method"] == "events.session/event"
+
+
 # ---------------------------------------------------------------------------
 # Mock 服务器
 # ---------------------------------------------------------------------------

@@ -108,6 +108,24 @@ class DshBridgeConfig(BaseConfig):
             description="是否允许无令牌远程访问高权限桥接接口",
         )
 
+    @config_section("mutual_control")
+    class MutualControlSection(SectionBase):
+        """限制 DSH 主动通过 Neo-MoFox 发送消息的双向控制接口。"""
+
+        enabled: bool = Field(
+            default=False,
+            description="启用后允许已安装 DSH 侧 MoFox 工具通过 Router 发送消息",
+        )
+        allowed_platforms: list[str] = Field(
+            default_factory=list,
+            description="允许 DSH 发送消息的平台白名单；留空表示允许所有已注册平台",
+        )
+        max_text_characters: int = Field(
+            default=12000,
+            gt=0,
+            description="DSH 单次发送文本的最大字符数",
+        )
+
     @config_section("llm")
     class LlmSection(SectionBase):
         """LLM 可见组件配置。"""
@@ -129,9 +147,9 @@ class DshBridgeConfig(BaseConfig):
             default="ask",
             description="审批策略：ask、autonomous 或 reject",
         )
-        progress_delivery: Literal["aggregate", "immediate"] = Field(
-            default="aggregate",
-            description="普通 session 进度事件的投递方式",
+        progress_delivery: Literal["aggregate", "immediate", "critical_only"] = Field(
+            default="immediate",
+            description="DSH 进度投递方式；immediate 逐条转发全部事件，aggregate 聚合普通进度",
         )
         progress_window_seconds: float = Field(
             default=2.0,
@@ -152,3 +170,4 @@ class DshBridgeConfig(BaseConfig):
     router: RouterSection = Field(default_factory=RouterSection)
     llm: LlmSection = Field(default_factory=LlmSection)
     interaction: InteractionSection = Field(default_factory=InteractionSection)
+    mutual_control: MutualControlSection = Field(default_factory=MutualControlSection)

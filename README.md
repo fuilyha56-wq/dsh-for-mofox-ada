@@ -6,13 +6,13 @@
 内部能力，而是完整保留 DSH 官方边界：任意一元 RPC、同源 HTTP、CLI 参数、
 profile、长期进程、下行事件和 `DSH_HOME` 数据。
 
-当前发布版本：`1.0.1`。
+当前发布版本：`1.1.0`。
 
 ## 双版本协议支持
 
 适配器内置两代 DSH Web 协议并自动探测（`bridge.protocol_mode = "auto"`）：
 
-| | legacy（0.1.0-rc.x） | modern（0.1.2-alpha/rc） |
+| | legacy（0.1.0-rc.x） | modern（0.1.2+，含 0.2.2-alpha.2） |
 | --- | --- | --- |
 | RPC 路由 | `POST /api/session.list`（点分） | `POST /api/session/list`（斜杠） |
 | payload | 扁平业务参数 | `{"args": {...}}` 具名参数包装 |
@@ -20,8 +20,8 @@ profile、长期进程、下行事件和 `DSH_HOME` 数据。
 | 交互回传 | `POST /api/respond` | `POST /api/$events/result` |
 | 认证 | 默认无 | 进程 token（`?token=` 换 `dsh-auth` Cookie） |
 
-已实测互通版本：`0.1.0-rc.6`、`0.1.2-alpha.2`、`0.1.2-alpha.5`、`0.1.2-rc.1`
-（npm 上不存在 `0.1.2-alpha.1`，alpha 系列自 `alpha.2` 起发布，协议同源）。
+已实测互通版本：`0.1.0-rc.6`、`0.1.2-alpha.2`、`0.1.2-alpha.5`、`0.1.2-rc.1`；
+包元数据同时兼容 Harness `0.2.1-rc.5` 和当前 `0.2.2-alpha.2` Cordis 工具 API。
 modern 服务需在 `bridge.web_token` 填入 `dsh web` 输出 URL 中 `?token=` 的值；
 若由适配器自动启动 Web，token 会从进程输出中自动提取。
 
@@ -36,14 +36,13 @@ dsh plugin --profile web add github:fuilyha56-wq/dsh-for-mofox-ada
 本地开发或已克隆仓库时：
 
 ```sh
+pnpm install --lockfile=false
 dsh plugin --profile web add .
 ```
 
-该 bundle 的作用是让 DSH profile 记录此集成包；它不在 DSH 的 Node/Cordis 进程中
-执行 Neo-MoFox 的 Python 代码。完整桥接运行时仍必须作为 Neo-MoFox 插件部署：将本目录
-放入 Neo-MoFox 的 `plugins/`，重启或重新加载 Neo-MoFox，然后确认
-`dsh_adapter:adapter:dsh_adapter` 已注册。DSH Web 与 Neo-MoFox 可以运行在同一台主机，
-默认通过 `http://127.0.0.1:18948` 通信。
+该包在 DSH 的 Node/Cordis 进程注册 `mofox_send` 工具；Python 桥接运行时仍须作为
+Neo-MoFox 插件部署：将本目录放入 Neo-MoFox 的 `plugins/`，重启或重新加载 Neo-MoFox，
+然后确认 `dsh_adapter:adapter:dsh_adapter` 已注册。两端默认通过 loopback 通信。
 
 未发布到 npm 前，建议固定可信提交安装，例如：
 
@@ -117,11 +116,34 @@ max_result_characters = 30000
 [interaction]
 enabled = true
 approval_policy = "ask"
-progress_delivery = "aggregate"
+progress_delivery = "immediate"          # 逐条返回 Harness 事件；也可选 aggregate / critical_only
 progress_window_seconds = 2.0
 max_event_text_characters = 12000
 persist_pending_requests = true
+
+[mutual_control]
+enabled = false                          # 关闭时 MoFox 仍可控制 DSH，DSH 不能向 MoFox 发消息
+allowed_platforms = []                   # 允许 DSH 发消息的平台；空列表表示不按平台限制
+max_text_characters = 12000
 ```
+
+### 双向控制
+
+默认仅保留 MoFox → DSH 控制。要允许 DSH 主动通过 MoFox 现有发送接口联系平台用户，
+需要两端分别启用：
+
+1. MoFox 配置 `[mutual_control].enabled = true`，并保持 `[router].enabled = true`。
+   可用 `allowed_platforms` 限定目标平台；设置 `[router].shared_token` 后，发送请求必须带同一令牌。
+2. DSH Web profile 的 `cordis.yml` 中，将 `dsh-for-mofox-ada` 的 `config.enabled` 设为
+   `true`，并把 `sharedToken` 设置为与 MoFox Router 相同的值。
+3. 两端在不同主机时，将 DSH 配置中的 `mofoxSendUrl` 指向 MoFox HTTP Router 地址，
+   并让 MoFox Router 监听可达网卡；保留共享令牌，不要开放无令牌远程访问。
+
+DSH 的 `mofox_send` 工具要求 `platform`、`text` 和 `user_id`/`group_id` 其中一个，
+发送操作走 `stream_api.get_or_create_stream` 与 MoFox `send_api.send_text`。任一端关闭后，
+DSH 工具不可用或 MoFox 返回 403。`progress_delivery = "immediate"` 会逐条投递
+Harness 的 Session 消息和其他会话事件；选择 `aggregate` 可合并普通进度，
+`critical_only` 仅保留问题、审批、错误与回合结束等关键事件。
 
 ## 进程生命周期管理
 
@@ -249,6 +271,7 @@ Router 挂载在 `/api/dsh-adapter`：
 | `POST` | `/execute` | 执行任意统一操作 |
 | `POST` | `/rpc` | 调用任意 DSH RPC |
 | `POST` | `/headless` | 执行 headless 任务 |
+| `POST` | `/send` | 双向控制开启后，通过 MoFox 原生 API 发消息 |
 
 通用调用示例：
 
@@ -260,6 +283,16 @@ POST /api/dsh-adapter/execute
     "method": "session.list",
     "payload": {}
   }
+}
+```
+
+DSH `mofox_send` 会调用 `POST /api/dsh-adapter/send`：
+
+```json
+{
+  "platform": "qq",
+  "user_id": "123456",
+  "text": "由 DSH 通过 Neo-MoFox 发送"
 }
 ```
 
@@ -356,5 +389,6 @@ DSH 回执 `{"accepted": true}` 后 pending 才会消费；网络失败或其他
 ## 验证
 
 ```powershell
-uv run pytest plugins/dsh_adapter/tests -q -p no:cacheprovider --no-cov
+uv run pytest plugins/dsh-for-mofox-ada/tests -q -p no:cacheprovider --no-cov
+node --test plugins/dsh-for-mofox-ada/tests/mofox-control.test.mjs
 ```

@@ -1,11 +1,12 @@
 {
   "name": "dsh-for-mofox-ada",
-  "version": "1.0.1",
-  "description": "DSH bundle and deployment metadata for the Neo-MoFox DSH Adapter bridge",
+  "version": "1.1.0",
+  "description": "Neo-MoFox DSH Adapter bundle with optional two-way message control",
   "type": "module",
   "main": "index.js",
   "files": [
     "index.js",
+    "mofox-control.js",
     "cordis.patch.yml",
     "README.md",
     "API.md",
@@ -19,13 +20,18 @@
     "neo-mofox",
     "adapter"
   ],
-  "engines": {
-    "node": ">=20"
-  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
+  },
+  "engines": {
+    "node": ">=20",
+    "dsh": "^0.1.0-rc.6 || ^0.2.1-rc.5 || ^0.2.2-alpha.2"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "^0.1.0-rc.6 || ^0.2.1-rc.5 || ^0.2.2-alpha.2",
+    "@deepseek-ai/schemastery": "^3.18.0"
   },
   "license": "UNLICENSED",
   "private": false

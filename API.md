@@ -227,6 +227,21 @@ async def respond_approval(rpc_id: str, outcome: str) -> dict[str, Any]: ...
 
 ## HTTP 下载与非 RPC 接口
 
+当 MoFox `[mutual_control].enabled = true` 时，DSH 侧的 `mofox_send` 工具可调用：
+
+```json
+POST /api/dsh-adapter/send
+{
+  "platform": "qq",
+  "user_id": "123456",
+  "text": "由 DSH 通过 Neo-MoFox 发送"
+}
+```
+
+私聊用 `user_id`，群聊用 `group_id`，两者必须且只能提供一个。该接口使用
+MoFox `stream_api.get_or_create_stream` 和 `send_api.send_text`，可选 `reply_to`。
+若设置 `router.shared_token`，DSH 工具的 `sharedToken` 必须配置相同值。
+
 `http_request` 覆盖不属于一元 RPC 的 DSH 路径，例如会话日志导出：
 
 ```json

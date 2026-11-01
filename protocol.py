@@ -341,16 +341,42 @@ def convert_mux_frame(
         event_name = frame.get("event")
         raw_args = frame.get("args") if isinstance(frame.get("args"), list) else []
         payload_arg = raw_args[-1] if raw_args else {}
-        session_id = raw_args[0] if raw_args and isinstance(raw_args[0], str) else None
+        session_id = _event_session_id(raw_args)
+        payload_type = event_name if isinstance(event_name, str) else "unknown"
+
+        # Current Harness Cordis publishes session/event(session, event). The
+        # first argument is a Session object rather than a string, and the
+        # second argument is the typed durable event. Keep that event intact
+        # under the bridge's stable session/event envelope so the MoFox renderer
+        # can carry every core and plugin-contributed event type.
+        if payload_type == "session/event":
+            session_event = raw_args[1] if len(raw_args) > 1 else payload_arg
+            if not isinstance(session_event, dict):
+                return []
+            payload: dict[str, Any] = {
+                "type": "session/event",
+                "event": dict(session_event),
+            }
+            if session_id:
+                payload["sessionId"] = session_id
+            return [
+                {
+                    "type": "server-request",
+                    "rpcId": f"{stream_id}:{payload_type}:{uuid4().hex[:8]}",
+                    "method": f"events.{payload_type}",
+                    "payload": payload,
+                }
+            ]
+
         payload: dict[str, Any]
         if isinstance(payload_arg, dict):
             payload = dict(payload_arg)
         else:
             payload = {"value": payload_arg}
-        payload_type = event_name if isinstance(event_name, str) else "unknown"
-        if isinstance(session_id, str) and session_id:
+        if session_id:
             payload.setdefault("sessionId", session_id)
         payload.setdefault("type", payload_type)
+        payload.setdefault("args", raw_args)
         return [
             {
                 "type": "server-request",
@@ -384,6 +410,21 @@ def convert_mux_frame(
             }
         ]
     return []
+
+
+def _event_session_id(raw_args: list[Any]) -> str | None:
+    """从新旧 Cordis 事件参数中解析 session 标识。"""
+
+    for argument in raw_args:
+        if isinstance(argument, str) and argument:
+            return argument
+        if not isinstance(argument, dict):
+            continue
+        for key in ("sessionId", "session_id", "agentId", "agent_id", "id"):
+            value = argument.get(key)
+            if isinstance(value, str) and value:
+                return value
+    return None
 
 
 @dataclass(slots=True)

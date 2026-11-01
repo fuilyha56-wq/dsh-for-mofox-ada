@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from typing import Any
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from fastapi.testclient import TestClient
 
@@ -80,3 +82,92 @@ def test_execute_endpoint_forwards_structured_operation() -> None:
     assert plugin.dispatcher.calls == [
         ("process_start", payload["parameters"])
     ]
+
+
+def test_dsh_message_send_requires_mutual_control_to_be_enabled() -> None:
+    """DSH 向 MoFox 发消息的接口必须由 MoFox 侧单独开启。"""
+
+    plugin = FakePlugin()
+    client = TestClient(DshAdapterRouter(plugin).app)  # type: ignore[arg-type]
+
+    response = client.post(
+        "/send",
+        json={"platform": "qq", "user_id": "user-1", "text": "hello"},
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Neo-MoFox mutual_control.enabled 未启用"
+
+
+def test_dsh_message_send_uses_native_stream_and_send_apis(
+    monkeypatch: Any,
+) -> None:
+    """互控端点按平台与收件人创建原生流，再调用 send_text。"""
+
+    plugin = FakePlugin()
+    plugin.config.mutual_control.enabled = True
+    plugin.config.mutual_control.allowed_platforms = ["qq"]
+    client = TestClient(DshAdapterRouter(plugin).app)  # type: ignore[arg-type]
+    get_or_create_stream = AsyncMock(
+        return_value=SimpleNamespace(stream_id="stream-123")
+    )
+    send_text = AsyncMock(return_value=True)
+    monkeypatch.setattr(
+        "src.app.plugin_system.api.stream_api.get_or_create_stream",
+        get_or_create_stream,
+    )
+    monkeypatch.setattr("src.app.plugin_system.api.send_api.send_text", send_text)
+
+    response = client.post(
+        "/send",
+        json={
+            "platform": "qq",
+            "user_id": " user-1 ",
+            "text": "hello from DSH",
+            "reply_to": "msg-9",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "ok": True,
+        "platform": "qq",
+        "stream_id": "stream-123",
+    }
+    get_or_create_stream.assert_awaited_once_with(
+        platform="qq", user_id="user-1", group_id="", chat_type="private"
+    )
+    send_text.assert_awaited_once_with(
+        "hello from DSH",
+        stream_id="stream-123",
+        platform="qq",
+        reply_to="msg-9",
+    )
+
+
+def test_dsh_message_send_enforces_platform_allowlist_and_single_target() -> None:
+    """互控发送应用平台白名单，并要求私聊/群聊目标二选一。"""
+
+    plugin = FakePlugin()
+    plugin.config.mutual_control.enabled = True
+    plugin.config.mutual_control.allowed_platforms = ["qq"]
+    client = TestClient(DshAdapterRouter(plugin).app)  # type: ignore[arg-type]
+
+    denied_platform = client.post(
+        "/send",
+        json={"platform": "telegram", "user_id": "u1", "text": "hello"},
+    )
+    no_target = client.post("/send", json={"platform": "qq", "text": "hello"})
+    two_targets = client.post(
+        "/send",
+        json={
+            "platform": "qq",
+            "user_id": "u1",
+            "group_id": "g1",
+            "text": "hello",
+        },
+    )
+
+    assert denied_platform.status_code == 403
+    assert no_target.status_code == 400
+    assert two_targets.status_code == 400

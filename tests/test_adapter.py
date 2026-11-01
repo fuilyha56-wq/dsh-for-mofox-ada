@@ -505,7 +505,7 @@ async def test_progress_events_are_aggregated_until_due_and_sent_as_one_summary(
 
     await adapter._handle_runtime_event(_make_progress_event(sequence=1))
     await adapter._handle_runtime_event(
-        _make_progress_event(sequence=2, event_type="tool/call")
+        _make_progress_event(sequence=2, event_type="session/progress")
     )
     assert sink.send.await_count == 0
 

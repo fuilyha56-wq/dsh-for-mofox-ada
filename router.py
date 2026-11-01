@@ -43,6 +43,16 @@ class HeadlessRequest(BaseModel):
     timeout: float | None = None
 
 
+class MoFoxSendRequest(BaseModel):
+    """向一个 Neo-MoFox 平台会话发送文本。"""
+
+    platform: str = Field(min_length=1, max_length=64)
+    text: str = Field(min_length=1)
+    user_id: str | None = None
+    group_id: str | None = None
+    reply_to: str | None = None
+
+
 class DshAdapterRouter(BaseRouter):
     """通过 Neo-MoFox HTTP 服务器暴露 DSH Adapter。"""
 
@@ -77,7 +87,7 @@ class DshAdapterRouter(BaseRouter):
         raise HTTPException(status_code=403, detail="DSH Adapter 远程访问被拒绝")
 
     def register_endpoints(self) -> None:
-        """注册状态、通用操作、RPC 与 headless 端点。"""
+        """注册 DSH 桥接、消息发送与 headless 端点。"""
 
         authorize = self._authorize
 
@@ -135,3 +145,81 @@ class DshAdapterRouter(BaseRouter):
             if payload.timeout is not None:
                 parameters["timeout"] = payload.timeout
             return await self.adapter_plugin.dispatcher.execute("headless", parameters)
+
+        @self.app.post("/send")
+        async def send_to_mofox(
+            payload: MoFoxSendRequest,
+            _: None = Depends(authorize),
+        ) -> dict[str, Any]:
+            """由启用互控模式的 DSH 工具复用 MoFox 原生发送 API。"""
+
+            config = self.adapter_plugin.config.mutual_control
+            if not config.enabled:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Neo-MoFox mutual_control.enabled 未启用",
+                )
+            platform = payload.platform.strip()
+            text = payload.text
+            user_id = payload.user_id.strip() if payload.user_id else ""
+            group_id = payload.group_id.strip() if payload.group_id else ""
+            if not platform:
+                raise HTTPException(status_code=400, detail="platform 不能为空")
+            if bool(user_id) == bool(group_id):
+                raise HTTPException(
+                    status_code=400,
+                    detail="必须且只能指定 user_id 或 group_id",
+                )
+            if not text.strip():
+                raise HTTPException(status_code=400, detail="text 不能为空")
+            if len(text) > config.max_text_characters:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        "text 超出 mutual_control.max_text_characters="
+                        f"{config.max_text_characters}"
+                    ),
+                )
+            allowed_platforms = {
+                item.strip().casefold()
+                for item in config.allowed_platforms
+                if isinstance(item, str) and item.strip()
+            }
+            if allowed_platforms and platform.casefold() not in allowed_platforms:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"平台 {platform!r} 不在 mutual_control.allowed_platforms 白名单中",
+                )
+
+            from src.app.plugin_system.api import send_api, stream_api
+
+            try:
+                stream = await stream_api.get_or_create_stream(
+                    platform=platform,
+                    user_id=user_id,
+                    group_id=group_id,
+                    chat_type="group" if group_id else "private",
+                )
+                sent = await send_api.send_text(
+                    text,
+                    stream_id=stream.stream_id,
+                    platform=platform,
+                    reply_to=payload.reply_to.strip() if payload.reply_to else None,
+                )
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Neo-MoFox message delivery failed",
+                ) from exc
+            if not sent:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Neo-MoFox adapter rejected the message",
+                )
+            return {
+                "ok": True,
+                "platform": platform,
+                "stream_id": stream.stream_id,
+            }

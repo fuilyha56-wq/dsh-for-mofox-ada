@@ -445,6 +445,11 @@ class DshAdapterCommand(BaseCommand):
     description = "调用和管理 DeepSeek Harness"
     permission_level = PermissionLevel.OWNER
 
+    async def execute(self, message_text: str) -> tuple[bool, str]:
+        """将规范化命令文本交给 BaseCommand 的 cmd_route 路由器。"""
+
+        return await super().execute(message_text)
+
     async def _reply_result(self, result: dict[str, Any]) -> tuple[bool, str]:
         """渲染并发送结构化命令结果。"""
 
